@@ -1,0 +1,52 @@
+use serde_json::Value;
+use std::process::{Command, Output};
+
+fn cli(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_plugbay"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn json(args: &[&str]) -> Value {
+    let result = cli(args);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout.iter().filter(|&&c| c == 10).count(), 1);
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn status_is_one_waybar_record() {
+    let status = json(&["--mock", "status", "--json"]);
+    assert_eq!(status["mock"], true);
+    assert_eq!(status["devices"].as_array().unwrap().len(), 3);
+    assert_eq!(status["text"], "Demo 82%");
+    assert!(
+        status["tooltip"]
+            .as_str()
+            .unwrap()
+            .contains("CMF Watch 2 Pro")
+    );
+    assert_eq!(status["devices"][0]["battery"]["case"], 64);
+    assert!(status["devices"][2]["battery"]["device"].is_null());
+}
+
+#[test]
+fn all_anc_modes_and_invalid_input() {
+    for mode in ["off", "on", "transparency"] {
+        assert_eq!(json(&["anc", mode, "--mock"])["devices"][0]["anc"], mode);
+    }
+    assert!(!cli(&["--mock", "anc", "invalid"]).status.success());
+}
+
+#[test]
+fn no_implicit_simulation() {
+    let output = cli(&["status", "--json"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--mock"));
+}

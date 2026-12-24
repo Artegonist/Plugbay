@@ -1,0 +1,13 @@
+[Unit]
+Description=Plugbay (demo)
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/plugbay --mock
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=graphical-session.target

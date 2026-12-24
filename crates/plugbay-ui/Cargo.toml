@@ -1,0 +1,39 @@
+[package]
+name = "plugbay-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Plugbay — центр управления Bluetooth-устройствами"
+default-run = "plugbay"
+
+[[bin]]
+name = "plugbay"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:iced", "dep:toml"]
+
+[dependencies]
+plugbay-core.workspace = true
+plugbay-bt.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+serde.workspace = true
+serde_json = "1"
+toml = { version = "0.9", optional = true }
+iced = { version = "0.14", optional = true, default-features = false, features = [
+    "tiny-skia", "x11", "wayland", "tokio", "advanced-shaping", "crisp", "svg",
+] }
+
+[package.metadata.deb]
+name = "plugbay"
+maintainer = "Plugbay contributors"
+license-file = ["../../LICENSE", "0"]
+depends = "$auto, libdbus-1-3, bluez, libwayland-client0, libwayland-cursor0, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxcb1, libxcb-shm0, libxcb-render0, libxcb-randr0, libxcb-xfixes0, fonts-inter"
+section = "utils"
+assets = [
+    ["target/release/plugbay", "usr/bin/", "755"],
+    ["../../packaging/linux/plugbay.service", "usr/share/doc/plugbay/examples/", "644"],
+    ["../../examples/bloodsnow.toml", "usr/share/doc/plugbay/examples/", "644"],
+]
