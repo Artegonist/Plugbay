@@ -11,7 +11,7 @@
 ## What is it?
 Plugbay is the universal app that will work both on Linux and MacOs. Goal of Plugbay is to make "The device hub" that will let anybody to add and controll almost any periferal devices (headphones, earbuds, smart watches, keyboards, LED, etc) from supported list. Also the plan is to make it easy to add your own specific device to supported list.
 
-## What is planned for native support?
+## What is planned first for native support?
 The first devices to be supported will be:
 1. CMF buds pro 2
 2. Freebuds 5i
