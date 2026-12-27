@@ -1,780 +1,553 @@
-//! Предпросмотр главного экрана в исходной сетке Figma.
-use crate::design_tokens::{
-    FONT_FAMILY, Palette, TypeStyle, layout as l, radius, typography as ty,
+//! Plugbay v2. One view model for physical and simulated devices.
+use crate::{
+    design_tokens::*,
+    theme::{Mode, Theme},
 };
-use crate::theme::{Mode, Theme};
-use iced::widget::{Stack, button, column, container, pin, row, scrollable, space, svg, text};
+use chrono::{Datelike, Local};
 use iced::{
-    Background, Border, Color, Element, Font, Length::Fill, Size, Task, Theme as IcedTheme,
+    Alignment::Center,
+    Color, Element, Font,
+    Length::{Fill, FillPortion},
+    Size, Subscription, Task, Theme as IcedTheme,
+    font::Weight,
+    keyboard,
+    widget::{button, column, container, row, scrollable, space, text, text_input},
+    window,
 };
-use plugbay_bt::MockTransport;
-use plugbay_core::{Connection, DeviceModel, DeviceState, NoiseControlMode, Snapshot};
-
-#[derive(Debug, Clone, Copy)]
-enum Message {
-    ToggleSidebar,
-    ToggleTheme,
-    Overview,
-    Details(usize),
-    Anc(NoiseControlMode),
-    Changed,
+use plugbay_bt::{Action, Controller, PLATFORM};
+use plugbay_core::{
+    ActivityEvent, Command, Connection, DeviceId, DeviceModel as Model, DeviceState, Equalizer,
+    NoiseControlMode as Noise, Snapshot, now,
+};
+use std::time::Duration;
+macro_rules! icon {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/",
+            $name,
+            ".svg"
+        )) as &'static [u8]
+    };
 }
-
+mod widgets;
+use widgets::*;
+mod pages;
+mod visuals;
+use visuals::{Finish, Visuals};
 type View = Element<'static, Message>;
-
-struct Preview {
-    transport: MockTransport,
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Page {
+    Overview,
+    Devices,
+    Activity,
+    Settings,
+    Details,
+    Add,
+}
+#[derive(Debug, Clone)]
+enum Message {
+    Loaded(Result<iced_runtime::image::Allocation, iced_runtime::image::Error>),
+    Frame(iced::time::Instant),
+    Finish(DeviceId, Finish),
+    Motion,
+    Replay(DeviceId),
+    Sync(DeviceId),
+    Notify(DeviceId),
+    Go(Page),
+    Select(DeviceId),
+    Do(Action),
+    Filter(u8),
+    Theme,
+    Sidebar,
+    Demo,
+    Poll,
+    Refresh,
+    Changed(u64),
+    Width(f32),
+    Search(String),
+    Find,
+    Back,
+}
+struct App {
+    visuals: Visuals,
+    hub: Controller,
     state: Snapshot,
+    demo: bool,
+    generation: u64,
     theme: Theme,
     collapsed: bool,
-    selected: Option<usize>,
+    width: f32,
+    page: Page,
+    selected: Option<DeviceId>,
+    query: String,
+    filter: u8,
+    poll: bool,
+    notice: Option<String>,
 }
-
-pub fn run(transport: MockTransport) -> Result<(), String> {
-    let theme = Theme::load().unwrap_or_else(|err| {
-        eprintln!("plugbay: {err}. Использую тему Figma.");
-        Theme::default()
-    });
-    iced::application(
-        move || Preview::new(transport.clone(), theme),
-        Preview::update,
-        Preview::view,
-    )
-    .title("Plugbay · Демонстрация")
-    .theme(|app: &Preview| match app.theme.mode {
-        Mode::Dark => IcedTheme::Dark,
-        Mode::Light => IcedTheme::Light,
-    })
-    .default_font(Font::with_name(FONT_FAMILY))
-    .window_size(Size::new(l::WINDOW_WIDTH, l::WINDOW_HEIGHT))
-    .run()
-    .map_err(|e| e.to_string())
-}
-
-impl Preview {
-    fn new(transport: MockTransport, theme: Theme) -> (Self, Task<Message>) {
-        // watch объединяет быстрые изменения: каждый сигнал читает последний снимок.
-        let updates = transport.store.subscribe();
-        let events = iced::futures::stream::unfold(updates, |mut rx| async move {
-            rx.changed().await.ok()?;
-            Some(((), rx))
-        });
-        let state = transport.store.snapshot();
-        (
-            Self {
-                transport,
-                state,
-                theme,
-                collapsed: false,
-                selected: None,
-            },
-            Task::run(events, |()| Message::Changed),
-        )
-    }
-
-    fn update(&mut self, message: Message) {
-        match message {
-            Message::ToggleSidebar => self.collapsed = !self.collapsed,
-            Message::ToggleTheme => self.theme.toggle(),
-            Message::Overview => self.selected = None,
-            Message::Details(index) => self.selected = Some(index),
-            Message::Anc(mode) => {
-                if let Err(err) = self.transport.set_anc(mode) {
-                    eprintln!("plugbay: {err}");
-                }
+pub fn run(demo: bool) -> Result<(), String> {
+    iced::application(move || App::new(demo), App::update, App::view)
+        .title(|a: &App| {
+            if a.demo {
+                "Plugbay · Эмулятор".to_string()
+            } else {
+                "Plugbay".to_string()
             }
-            Message::Changed => self.state = self.transport.store.snapshot(),
-        }
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
-        let sidebar = if self.collapsed {
-            l::NAV_COLLAPSED
-        } else {
-            l::SIDEBAR
-        };
-        let device = self.selected.and_then(|i| self.state.devices.get(i));
-        let body = if let Some(d) = device {
-            details(p, d)
-        } else {
-            overview(p, &self.state)
-        };
-        let content = row![
-            nav(p, self.collapsed, device.is_some(), self.state.bluetooth),
-            space().width(l::CONTENT_LEFT),
-            body,
-            space().width(l::CONTENT_RIGHT)
-        ]
-        .width(sidebar + l::CONTENT_LEFT + l::CONTENT_WIDTH + l::CONTENT_RIGHT)
-        .height(l::WINDOW_HEIGHT);
-        container(
-            scrollable(content)
-                .direction(scrollable::Direction::Both {
-                    horizontal: Default::default(),
-                    vertical: Default::default(),
-                })
-                .width(Fill)
-                .height(Fill),
-        )
-        .width(Fill)
-        .height(Fill)
-        .style(move |_| container::Style::default().background(p.background))
-        .into()
-    }
-}
-
-fn label(s: impl Into<String>, style: TypeStyle, color: Color) -> View {
-    text(s.into())
-        .font(style.font())
-        .size(style.size)
-        .color(color)
-        .into()
-}
-
-fn tile(
-    child: impl Into<View>,
-    w: f32,
-    h: f32,
-    r: f32,
-    fill: Color,
-    stroke: Option<Color>,
-) -> View {
-    container(child)
-        .width(w)
-        .height(h)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(fill)),
-            border: Border {
-                color: stroke.unwrap_or(Color::TRANSPARENT),
-                width: if stroke.is_some() { l::STROKE } else { 0.0 },
-                radius: r.into(),
-            },
+        })
+        .theme(|a: &App| match a.theme.mode {
+            Mode::Dark => IcedTheme::Dark,
+            Mode::Light => IcedTheme::Light,
+        })
+        .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Inter-Bold.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf").as_slice())
+        .default_font(Font::with_name(INTER))
+        .window(window::Settings {
+            size: Size::new(WIDTH, HEIGHT),
+            min_size: Some(Size::new(640., 520.)),
             ..Default::default()
         })
-        .into()
+        .subscription(App::subscription)
+        .run()
+        .map_err(|e| e.to_string())
 }
-
-fn icon(data: &'static [u8], size: f32, tint: Color) -> View {
-    svg(svg::Handle::from_memory(data))
-        .width(size)
-        .height(size)
-        .style(move |_, _| svg::Style { color: Some(tint) })
-        .into()
+fn watch(d: &DeviceState) -> bool {
+    d.model == Model::CmfWatch2Pro
 }
-
-fn click(child: impl Into<View>, msg: Message) -> View {
-    button(child)
-        .padding(0)
-        .style(|_, _| button::Style {
-            text_color: Color::WHITE,
-            ..Default::default()
-        })
-        .on_press(msg)
-        .into()
+fn connected(d: &DeviceState) -> bool {
+    d.connection == Connection::Connected
 }
-
-fn at(x: f32, y: f32, child: impl Into<View>) -> View {
-    pin(child).x(x).y(y).width(Fill).height(Fill).into()
+fn cmd(d: &DeviceState, op: Command) -> Message {
+    Message::Do(Action::Request(d.id.clone(), op))
 }
-
-fn scene(w: f32, h: f32, items: Vec<View>) -> View {
-    Stack::with_children(items).width(w).height(h).into()
-}
-
-fn action(title: &str, w: f32, h: f32, fill: Color, ink: Color, msg: Message) -> View {
-    click(
-        tile(
-            container(label(title, ty::MEDIUM_12, ink))
-                .center_x(Fill)
-                .center_y(Fill),
-            w,
-            h,
-            radius::BUTTON,
-            fill,
-            None,
-        ),
-        msg,
-    )
-}
-
-fn nav(p: Palette, collapsed: bool, detail: bool, bluetooth: bool) -> View {
-    let width = if collapsed {
-        l::NAV_COLLAPSED
-    } else {
-        l::SIDEBAR
-    };
-    let mut items = vec![at(
-        if collapsed { 21.0 } else { l::BRAND_INSET },
-        28.0,
-        click(
-            label(
-                if collapsed { "PB" } else { "plugbay" },
-                if collapsed {
-                    ty::SEMIBOLD_13
-                } else {
-                    ty::BOLD_22
-                },
-                p.text,
-            ),
-            Message::ToggleSidebar,
-        ),
-    )];
-    if !collapsed {
-        items.extend([
-            at(29., 58., label("CONNECTED DEVICES", ty::MEDIUM_9, p.muted)),
-            at(28., 112., label("ПРОСТРАНСТВО", ty::MEDIUM_9, p.muted)),
-        ]);
-    }
-    let entries: [(&str, &[u8]); 4] = [
-        ("Обзор", include_bytes!("../assets/overview.svg")),
-        ("Устройства", include_bytes!("../assets/devices.svg")),
-        ("Активность", include_bytes!("../assets/activity.svg")),
-        ("Настройки", include_bytes!("../assets/settings.svg")),
-    ];
-    for (i, (name, path)) in entries.into_iter().enumerate() {
-        let selected = i == usize::from(detail);
-        let (x, w, h, y) = if collapsed {
-            (8., 56., 40., 114. + 48. * i as f32)
-        } else if detail {
-            (
-                l::NAV_INSET,
-                206.,
-                l::NAV_ITEM_HEIGHT,
-                136. + l::NAV_ITEM_STEP * i as f32,
-            )
-        } else {
-            (l::NAV_INSET, 206., 42., [136., 186., 228., 270.][i])
-        };
-        let ink = if selected {
-            if collapsed { p.nav_label } else { p.text }
-        } else {
-            p.muted
-        };
-        let mut entry = vec![at(
-            if collapsed { 18. } else { 14. },
-            10.,
-            icon(path, l::NAV_ICON, ink),
-        )];
-        if !collapsed {
-            entry.push(at(
-                40.,
-                12.,
-                label(
-                    name,
-                    if selected {
-                        ty::MEDIUM_13
-                    } else {
-                        ty::REGULAR_13
-                    },
-                    ink,
-                ),
-            ));
-        }
-        let fill = if selected {
-            if collapsed { p.nav_active } else { p.selection }
-        } else {
-            Color::TRANSPARENT
-        };
-        let item = tile(scene(w, h, entry), w, h, radius::NAV_ITEM, fill, None);
-        items.push(at(
-            x,
-            y,
-            match i {
-                0 => click(item, Message::Overview),
-                1 => click(item, Message::Details(0)),
-                _ => item,
-            },
-        ));
-    }
-    if collapsed {
-        items.push(at(
-            25.,
-            757.,
-            click(
-                icon(include_bytes!("../assets/expand.svg"), 22., p.nav_muted),
-                Message::ToggleSidebar,
-            ),
-        ));
-        items.push(at(
-            50.,
-            763.,
-            tile(space(), 8., 8., radius::DOT, p.online, None),
-        ));
-    } else {
-        let os = if cfg!(target_os = "macos") {
-            "macOS"
-        } else {
-            "Linux"
-        };
-        let status = if bluetooth {
-            "включён"
-        } else {
-            "выключен"
-        };
-        items.push(at(
-            16.,
-            742.,
-            click(
-                tile(
-                    scene(
-                        206.,
-                        58.,
-                        vec![
-                            at(14., 9., label("СИСТЕМА", ty::MEDIUM_9, p.muted)),
-                            at(
-                                14.,
-                                28.,
-                                label(format!("{os} · Bluetooth {status}"), ty::REGULAR_10, p.text),
-                            ),
-                            at(
-                                175.,
-                                19.,
-                                icon(include_bytes!("../assets/collapse.svg"), 20., p.muted),
-                            ),
-                        ],
-                    ),
-                    206.,
-                    58.,
-                    radius::BUTTON,
-                    p.system,
-                    Some(p.border),
-                ),
-                Message::ToggleSidebar,
-            ),
-        ));
-    }
-    tile(
-        scene(width, l::WINDOW_HEIGHT, items),
-        width,
-        l::WINDOW_HEIGHT,
-        0.,
-        if collapsed {
-            p.nav_background
-        } else {
-            p.sidebar
-        },
-        None,
-    )
-}
-
-fn charge(p: Palette, level: Option<u8>, w: f32, h: f32) -> View {
-    let mut items = vec![tile(space(), w, h, radius::BATTERY, p.track, None)];
-    if let Some(n @ 1..=100) = level {
-        items.push(tile(
-            space(),
-            (w * f32::from(n) / 100.).round(),
-            h,
-            radius::BATTERY,
-            p.highlight,
-            None,
-        ));
-    }
-    scene(w, h, items)
+fn select(d: &DeviceState) -> Message {
+    Message::Select(d.id.clone())
 }
 fn percent(value: Option<u8>) -> String {
     value.map_or_else(|| "—".into(), |n| format!("{n}%"))
 }
-fn card(p: Palette, d: &DeviceState, index: usize) -> View {
-    let (name, sub) = match d.model {
-        DeviceModel::HuaweiFreeBuds5i => ("HUAWEI FreeBuds 5i", "FreeBuds 5i"),
-        DeviceModel::CmfBuds2Pro => ("CMF Buds 2 Pro", "Беспроводные наушники"),
-        DeviceModel::CmfWatch2Pro => ("CMF Watch 2 Pro", "Умные часы"),
-    };
-    let (status, dot, tint, x) = match d.connection {
-        Connection::Connected => ("Подключены", p.online, p.online_icon, 208.),
-        Connection::Nearby => ("Рядом", p.nearby, p.nearby_icon, 201.),
-        Connection::Disconnected => ("Не подключены", p.offline, p.offline_icon, 201.),
-    };
-    let data: &[u8] = if d.model == DeviceModel::CmfWatch2Pro {
-        include_bytes!("../assets/watch.svg")
-    } else {
-        include_bytes!("../assets/headphones.svg")
-    };
-    let pad = l::CARD_INSET;
-    let content = scene(
-        l::CARD_WIDTH,
-        l::CARD_HEIGHT,
-        vec![
-            at(
-                pad,
-                pad,
-                tile(
-                    container(icon(data, l::DEVICE_GLYPH, tint))
-                        .center_x(Fill)
-                        .center_y(Fill),
-                    l::DEVICE_ICON,
-                    l::DEVICE_ICON,
-                    radius::ICON,
-                    p.icon_background,
-                    None,
-                ),
-            ),
-            at(
-                x,
-                26.,
-                tile(
-                    space(),
-                    l::CONNECTION_DOT,
-                    l::CONNECTION_DOT,
-                    radius::DOT,
-                    dot,
-                    None,
-                ),
-            ),
-            at(
-                x + 10.,
-                23.,
-                label(
-                    status,
-                    ty::MEDIUM_9,
-                    if d.connection == Connection::Connected {
-                        p.highlight
-                    } else {
-                        p.muted
+fn transport(d: &DeviceState) -> &'static str {
+    match d.model {
+        Model::CmfWatch2Pro => "BLE  ·  GATT FFF0",
+        Model::CmfBuds2Pro => "RFCOMM  ·  SDP B172",
+        _ => "RFCOMM  ·  Канал 16",
+    }
+}
+fn when(t: u64) -> String {
+    chrono::DateTime::from_timestamp(t as i64, 0).map_or_else(
+        || "—".into(),
+        |d| d.with_timezone(&Local).format("%H:%M").to_string(),
+    )
+}
+fn day() -> String {
+    let t = Local::now();
+    let name = [
+        "Понедельник",
+        "Вторник",
+        "Среда",
+        "Четверг",
+        "Пятница",
+        "Суббота",
+        "Воскресенье",
+    ][t.weekday().num_days_from_monday() as usize];
+    let month = [
+        "января",
+        "февраля",
+        "марта",
+        "апреля",
+        "мая",
+        "июня",
+        "июля",
+        "августа",
+        "сентября",
+        "октября",
+        "ноября",
+        "декабря",
+    ][t.month0() as usize];
+    format!("{name}, {} {month}", t.day())
+}
+impl App {
+    fn new(demo: bool) -> (Self, Task<Message>) {
+        let theme = Theme::load().unwrap_or_else(|e| {
+            eprintln!("plugbay: {e}");
+            Theme::default()
+        });
+        let hub = Controller::spawn(demo);
+        let mut app = Self {
+            visuals: Visuals::default(),
+            state: hub.store.snapshot(),
+            hub,
+            demo,
+            generation: 0,
+            theme,
+            collapsed: false,
+            width: WIDTH,
+            page: Page::Overview,
+            selected: None,
+            query: String::new(),
+            filter: 0,
+            poll: true,
+            notice: None,
+        };
+        let task = Task::batch([app.listen(), app.visuals.preload()]);
+        (app, task)
+    }
+    fn listen(&mut self) -> Task<Message> {
+        let rx = self.hub.store.subscribe();
+        self.state = self.hub.store.snapshot();
+        let generation = self.generation;
+        Task::run(
+            iced::futures::stream::unfold(rx, |mut rx| async move {
+                rx.changed().await.ok()?;
+                Some(((), rx))
+            }),
+            move |()| Message::Changed(generation),
+        )
+    }
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subscriptions = vec![
+            window::resize_events().map(|(_, size)| Message::Width(size.width)),
+            keyboard::listen().filter_map(|e| match e {
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                } => Some(Message::Back),
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Character(c),
+                    modifiers,
+                    ..
+                } if modifiers.command() && c.eq_ignore_ascii_case("k") => Some(Message::Find),
+                _ => None,
+            }),
+        ];
+        if self.poll && !self.demo {
+            subscriptions.push(iced::time::every(Duration::from_secs(30)).map(|_| Message::Refresh))
+        }
+        if self.visuals.playing() {
+            subscriptions.push(iced::time::every(Duration::from_millis(16)).map(Message::Frame));
+        }
+        Subscription::batch(subscriptions)
+    }
+    fn navigate(&mut self, page: Page) {
+        self.visuals.stop();
+        if page == Page::Details
+            && let Some(d) = self.current()
+            && d.model == Model::HuaweiFreeBuds5i
+            && connected(d)
+        {
+            self.visuals.case_motion(d.id.clone());
+        }
+        self.page = page;
+        self.filter = 0;
+        self.query.clear();
+        self.notice = None;
+    }
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Loaded(Ok(texture)) => self.visuals.textures.push(texture),
+            Message::Loaded(Err(error)) => eprintln!("plugbay: {error}"),
+            Message::Frame(at) => self.visuals.tick(at),
+            Message::Finish(id, finish) => self.visuals.choose(id, finish),
+            Message::Motion => {
+                self.visuals.enabled = !self.visuals.enabled;
+                self.visuals.stop();
+            }
+            Message::Replay(id) => self.visuals.case_motion(id),
+            Message::Sync(id) => {
+                return self.update(Message::Do(Action::Request(id, plugbay_bt::clock())));
+            }
+            Message::Notify(id) => {
+                return self.update(Message::Do(Action::Request(
+                    id,
+                    Command::Notify(now() as u32),
+                )));
+            }
+            Message::Theme => self.theme.toggle(),
+            Message::Sidebar => self.collapsed = !self.collapsed,
+            Message::Go(page) => self.navigate(page),
+            Message::Filter(i) => self.filter = i,
+            Message::Select(id) => {
+                self.selected = Some(id);
+                self.navigate(Page::Details)
+            }
+            Message::Back => self.navigate(if matches!(self.page, Page::Details | Page::Add) {
+                Page::Devices
+            } else {
+                Page::Overview
+            }),
+            Message::Search(s) => {
+                self.query = s;
+                self.filter = 0;
+                self.page = Page::Devices
+            }
+            Message::Find => {
+                self.navigate(Page::Devices);
+                return iced::widget::operation::focus("search");
+            }
+            Message::Width(w) => self.width = w,
+            Message::Demo => {
+                self.demo = !self.demo;
+                self.generation += 1;
+                self.selected = None;
+                self.navigate(Page::Overview);
+                self.hub = Controller::spawn(self.demo);
+                return self.listen();
+            }
+            Message::Changed(g) => {
+                if g == self.generation {
+                    let next = self.hub.store.snapshot();
+                    for d in &next.devices {
+                        if d.model == Model::HuaweiFreeBuds5i
+                            && self
+                                .state
+                                .devices
+                                .iter()
+                                .any(|old| old.id == d.id && connected(old) != connected(d))
+                        {
+                            self.visuals.case_motion(d.id.clone());
+                        }
+                    }
+                    self.state = next;
+                }
+            }
+            Message::Poll => self.poll = !self.poll,
+            Message::Refresh => {
+                if !self.state.scanning && self.state.devices.iter().any(connected) {
+                    let _ = self.hub.send(Action::Refresh);
+                }
+            }
+            Message::Do(action) => {
+                if !self.state.scanning {
+                    self.notice = self
+                        .hub
+                        .send(action)
+                        .err()
+                        .map(|_| "Транспорт занят. Повторите действие".into());
+                }
+            }
+        }
+        Task::none()
+    }
+    fn compact(&self) -> bool {
+        self.collapsed || self.width < 1110.
+    }
+    fn narrow(&self) -> bool {
+        self.width < 940.
+    }
+    fn current(&self) -> Option<&DeviceState> {
+        self.state
+            .devices
+            .iter()
+            .find(|d| Some(&d.id) == self.selected.as_ref())
+            .or_else(|| self.state.devices.first())
+    }
+    fn view(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let mut body = column![].spacing(16).padding(24).width(Fill);
+        if let Some(error) = self.notice.as_ref().or(self.state.error.as_ref()) {
+            body = body.push(
+                chip(txt(error, 14, p.low), fade(p.low, 0.09), 12.)
+                    .padding(12)
+                    .width(Fill),
+            );
+        }
+        body = body.push(match self.page {
+            Page::Overview => self.overview(p),
+            Page::Devices => self.devices(p),
+            Page::Details => self.details(p),
+            Page::Activity => self.activity(p),
+            Page::Settings => self.settings(p),
+            Page::Add => self.add(p),
+        });
+        let main = column![self.toolbar(p), scrollable(body).height(Fill).width(Fill)]
+            .width(Fill)
+            .height(Fill);
+        container(row![self.sidebar(p), main])
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| container::Style::default().background(p.background))
+            .into()
+    }
+    fn sidebar(&self, p: Palette) -> View {
+        let compact = self.compact();
+        let width = if compact { COLLAPSED } else { SIDEBAR };
+        let logo = row![typeface_logo(p), dot(p.primary, 8.)]
+            .spacing(8)
+            .align_y(Center);
+        let mut nav = column![]
+            .spacing(5)
+            .padding([16, 12])
+            .width(width)
+            .height(Fill);
+        if self.width >= 1110. {
+            nav = nav.push(
+                container(flat(
+                    p,
+                    glyph(icon!("sidebar"), 20., p.secondary),
+                    Message::Sidebar,
+                ))
+                .align_right(Fill)
+                .padding([0, 8]),
+            )
+        }
+        if !compact {
+            nav = nav.push(
+                container(column![logo, bold("МАСТЕР УСТРОЙСТВ", 10, p.muted)].spacing(4)).padding(
+                    iced::Padding {
+                        top: 34.,
+                        bottom: 20.,
+                        left: 12.,
+                        right: 0.,
                     },
                 ),
-            ),
-            at(pad, 83., label(name, ty::MEDIUM_15, p.text)),
-            at(pad, 106., label(sub, ty::REGULAR_10, p.muted)),
-            at(pad, 151., label("ЗАРЯД", ty::MEDIUM_8, p.muted)),
-            at(
-                255.,
-                149.,
-                label(percent(d.battery.device), ty::MEDIUM_10, p.text),
-            ),
-            at(
-                pad,
-                174.,
-                charge(p, d.battery.device, l::BATTERY_WIDTH, l::BATTERY_HEIGHT),
-            ),
-            at(
-                pad,
-                196.,
-                label("Настроить устройство  →", ty::MEDIUM_9, p.text),
-            ),
-        ],
-    );
-    click(
-        tile(
-            content,
-            l::CARD_WIDTH,
-            l::CARD_HEIGHT,
-            radius::CARD,
-            p.surface,
-            Some(p.border),
-        ),
-        Message::Details(index),
-    )
-}
-
-fn overview(p: Palette, state: &Snapshot) -> View {
-    let cards = iced::widget::Row::with_children(
-        state.devices.iter().enumerate().map(|(i, d)| card(p, d, i)),
-    )
-    .spacing(l::CARD_GAP);
-    let status = if state.bluetooth {
-        "Bluetooth активен"
-    } else {
-        "Bluetooth выключен"
-    };
-    let banner = tile(
-        scene(
-            l::CONTENT_WIDTH,
-            l::BANNER_HEIGHT,
-            vec![
-                at(
-                    18.,
-                    18.,
-                    tile(
-                        space(),
-                        l::STATUS_DOT,
-                        l::STATUS_DOT,
-                        radius::DOT,
-                        if state.bluetooth {
-                            p.highlight
-                        } else {
-                            p.offline
-                        },
-                        None,
-                    ),
-                ),
-                at(38., 13., label(status, ty::MEDIUM_12, p.text)),
-                at(
-                    164.,
-                    13.,
-                    label("Поиск новых устройств выключен", ty::REGULAR_11, p.muted),
-                ),
-            ],
-        ),
-        l::CONTENT_WIDTH,
-        l::BANNER_HEIGHT,
-        radius::BUTTON,
-        p.banner,
-        Some(p.banner_border),
-    );
-    let mut activity = vec![
-        at(
-            l::PANEL_INSET,
-            23.,
-            label("НЕДАВНЯЯ АКТИВНОСТЬ", ty::MEDIUM_9, p.muted),
-        ),
-        at(
-            l::PANEL_INSET,
-            120.,
-            tile(space(), 596., 1., 0., p.border, None),
-        ),
-    ];
-    for (i, (symbol, event, time)) in [
-        ("↗", "FreeBuds подключены", "Сегодня, 12:42"),
-        ("◉", "Bluetooth включён", "Сегодня, 12:36"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let y = 58. + i as f32 * l::EVENT_STEP;
-        activity.extend([
-            at(
-                l::PANEL_INSET,
-                y,
-                tile(
-                    container(label(symbol, ty::MEDIUM_14, p.highlight))
-                        .center_x(Fill)
-                        .center_y(Fill),
-                    30.,
-                    30.,
-                    radius::NAV_ITEM,
-                    p.icon_background,
-                    None,
-                ),
-            ),
-            at(66., y + 2., label(event, ty::MEDIUM_11, p.text)),
-            at(66., y + 22., label(time, ty::REGULAR_9, p.muted)),
-        ]);
-    }
-    let left = tile(
-        scene(l::PANEL_LEFT, l::PANEL_HEIGHT, activity),
-        l::PANEL_LEFT,
-        l::PANEL_HEIGHT,
-        radius::CARD,
-        p.surface,
-        Some(p.border),
-    );
-    let quick = |data: &'static [u8], name: &str| {
-        tile(
-            scene(
-                278.,
-                l::QUICK_HEIGHT,
-                vec![
-                    at(20., 15., icon(data, 18., p.action_icon)),
-                    at(48., 17., label(name, ty::MEDIUM_11, p.text)),
-                ],
-            ),
-            278.,
-            l::QUICK_HEIGHT,
-            radius::BUTTON,
-            p.action,
-            None,
-        )
-    };
-    let right = tile(
-        scene(
-            l::PANEL_RIGHT,
-            l::PANEL_HEIGHT,
-            vec![
-                at(
-                    l::PANEL_INSET,
-                    23.,
-                    label("БЫСТРЫЕ ДЕЙСТВИЯ", ty::MEDIUM_9, p.muted),
-                ),
-                at(
-                    18.,
-                    52.,
-                    quick(include_bytes!("../assets/find.svg"), "Найти устройства"),
-                ),
-                at(
-                    18.,
-                    118.,
-                    quick(
-                        include_bytes!("../assets/bluetooth.svg"),
-                        "Параметры Bluetooth",
-                    ),
-                ),
-                at(
-                    l::PANEL_INSET,
-                    200.,
-                    label(
-                        "Уровень заряда обновляется при подключении.",
-                        ty::REGULAR_9,
-                        p.muted,
-                    ),
-                ),
-            ],
-        ),
-        l::PANEL_RIGHT,
-        l::PANEL_HEIGHT,
-        radius::CARD,
-        p.surface,
-        Some(p.border),
-    );
-    scene(
-        l::CONTENT_WIDTH,
-        l::WINDOW_HEIGHT,
-        vec![
-            at(
-                0.,
-                l::CONTENT_TOP,
-                label("Среда, 24 декабря", ty::REGULAR_11, p.muted),
-            ),
-            at(0., 55., label("Устройства", ty::BOLD_28, p.text)),
-            at(
-                0.,
-                94.,
-                label(
-                    "Состояние ваших устройств и быстрый доступ к настройкам.",
-                    ty::REGULAR_12,
-                    p.muted,
-                ),
-            ),
-            at(
-                810.,
-                42.,
-                tile(
-                    scene(
-                        l::ADD_WIDTH,
-                        l::ADD_HEIGHT,
-                        vec![at(
-                            33.,
-                            11.,
-                            label("+  Добавить", ty::MEDIUM_12, p.on_primary),
-                        )],
-                    ),
-                    l::ADD_WIDTH,
-                    l::ADD_HEIGHT,
-                    radius::BUTTON,
-                    p.primary,
-                    None,
-                ),
-            ),
-            at(0., l::BODY_TOP, banner),
-            at(0., 211., label("ВАШИ УСТРОЙСТВА", ty::MEDIUM_9, p.muted)),
-            at(
-                898.,
-                211.,
-                label(
-                    format!("{} устройства", state.devices.len()),
-                    ty::REGULAR_10,
-                    p.muted,
-                ),
-            ),
-            at(0., 236., cards),
-            at(0., 488., row![left, right].spacing(l::PANEL_GAP)),
-            at(
-                0.,
-                780.,
-                action(
-                    "Сменить тему",
-                    136.,
-                    30.,
-                    p.action,
-                    p.text,
-                    Message::ToggleTheme,
-                ),
-            ),
-        ],
-    )
-}
-
-fn details(p: Palette, d: &DeviceState) -> View {
-    let b = &d.battery;
-    let mut info = column![label(d.model.name(), ty::BOLD_19, p.text)].spacing(12);
-    for (name, level) in [
-        ("Устройство", b.device),
-        ("Левый", b.left),
-        ("Правый", b.right),
-        ("Зарядный кейс", b.case),
-    ] {
-        if level.is_some() {
-            info = info
-                .push(label(
-                    format!("{name}    {}", percent(level)),
-                    ty::REGULAR_11,
-                    p.text,
-                ))
-                .push(charge(
-                    p,
-                    level,
-                    l::DETAIL_BATTERY_WIDTH,
-                    l::DETAIL_BATTERY_HEIGHT,
-                ));
+            )
+        } else {
+            nav = nav.push(container(dot(p.primary, 9.)).center_x(Fill).center_y(48))
         }
-    }
-    if b == &Default::default() {
-        info = info.push(label("Заряд неизвестен", ty::REGULAR_11, p.muted));
-    }
-    let mut controls = column![label("ШУМОПОДАВЛЕНИЕ", ty::MEDIUM_9, p.muted)].spacing(12);
-    if let Some(current) = d.anc.filter(|_| d.connection == Connection::Connected) {
-        for (mode, title) in [
-            (NoiseControlMode::On, "Включено"),
-            (NoiseControlMode::Transparency, "Прозрачность"),
-            (NoiseControlMode::Off, "Выключено"),
+        for (page, icon, name, ink) in [
+            (Page::Overview, icon!("overview"), "Обзор", p.blue),
+            (Page::Devices, icon!("devices"), "Устройства", p.accent),
+            (Page::Activity, icon!("activity"), "Активность", p.mint),
+            (Page::Settings, icon!("settings"), "Настройки", p.nearby),
         ] {
-            let (fill, ink) = if mode == current {
-                (p.primary, p.on_primary)
-            } else {
-                (p.action, p.text)
-            };
-            controls = controls.push(action(title, 276., 48., fill, ink, Message::Anc(mode)));
+            let active = self.page == page
+                || page == Page::Devices && matches!(self.page, Page::Add | Page::Details);
+            let mut item = row![glyph(icon, 20., ink)].align_y(Center).spacing(12);
+            if !compact {
+                item = item.push(if active {
+                    bold(name, 14, p.text)
+                } else {
+                    txt(name, 14, p.secondary)
+                });
+                if page == Page::Devices {
+                    item = item.push(space().width(Fill)).push(digits(
+                        self.state.devices.len().to_string(),
+                        12,
+                        p.muted,
+                    ));
+                }
+            }
+            nav = nav.push(
+                press(
+                    p,
+                    item,
+                    if active { p.action } else { Color::TRANSPARENT },
+                    Message::Go(page),
+                )
+                .width(Fill)
+                .padding([10, 12]),
+            );
         }
-    } else {
-        controls = controls.push(label("Недоступно", ty::REGULAR_11, p.muted));
+        let mut status = row![glyph(icon!("bt"), 20., p.blue)]
+            .align_y(Center)
+            .spacing(10);
+        if !compact {
+            status = status.push(
+                column![
+                    txt(
+                        if self.demo {
+                            "Эмулятор активен"
+                        } else {
+                            "Bluetooth"
+                        },
+                        13,
+                        p.secondary
+                    ),
+                    txt(
+                        if self.demo {
+                            "Виртуальные устройства"
+                        } else {
+                            PLATFORM
+                        },
+                        11,
+                        p.muted
+                    )
+                ]
+                .spacing(4),
+            )
+        }
+        nav = nav
+            .push(space().height(Fill))
+            .push(chip(space(), p.border, 0.).width(Fill).height(1))
+            .push(
+                press(p, status, Color::TRANSPARENT, Message::Go(Page::Settings))
+                    .padding([10, 12])
+                    .width(Fill),
+            );
+        container(nav)
+            .style(move |_| container::Style::default().background(p.sidebar))
+            .into()
     }
-    scene(
-        l::CONTENT_WIDTH,
-        l::WINDOW_HEIGHT,
-        vec![
-            at(
-                0.,
-                l::CONTENT_TOP,
-                click(
-                    label("← УСТРОЙСТВА", ty::REGULAR_11, p.muted),
-                    Message::Overview,
-                ),
+    fn toolbar(&self, p: Palette) -> View {
+        let mut bar = row![].spacing(12).align_y(Center);
+        if !self.narrow() {
+            bar = bar.push(txt(day(), 13, p.secondary))
+        }
+        let search = text_input(
+            if cfg!(target_os = "macos") {
+                "Поиск                 ⌘K"
+            } else {
+                "Поиск            Ctrl K"
+            },
+            &self.query,
+        )
+        .id("search")
+        .size(13)
+        .padding([8, 12])
+        .width(172)
+        .on_input(Message::Search)
+        .style(move |_, status| text_input::Style {
+            background: p.surface.into(),
+            border: border(
+                if matches!(status, text_input::Status::Focused { .. }) {
+                    p.accent
+                } else {
+                    p.border
+                },
+                20.,
             ),
-            at(0., 55., label(d.model.name(), ty::BOLD_28, p.text)),
-            at(
-                0.,
-                94.,
-                label(
-                    "Демонстрационные данные · Изменения действуют до закрытия окна.",
-                    ty::REGULAR_12,
-                    p.muted,
-                ),
-            ),
-            at(
-                0.,
-                l::BODY_TOP,
-                tile(
-                    container(info).padding(l::DETAIL_INSET),
-                    l::DETAIL_WIDTH,
-                    l::DETAIL_HEIGHT,
-                    radius::CARD,
-                    p.surface,
-                    Some(p.border),
-                ),
-            ),
-            at(
-                l::DETAIL_WIDTH + l::PANEL_GAP,
-                l::BODY_TOP,
-                tile(
-                    container(controls).padding(l::DETAIL_INSET),
-                    l::DETAIL_ACTIONS,
-                    l::DETAIL_HEIGHT,
-                    radius::CARD,
-                    p.surface,
-                    Some(p.border),
-                ),
-            ),
-        ],
-    )
+            icon: p.muted,
+            placeholder: p.muted,
+            value: p.text,
+            selection: p.track,
+        });
+        bar = bar
+            .push(space().width(Fill))
+            .push(search)
+            .push(pill(
+                p,
+                icon!("sound"),
+                if self.demo {
+                    "Эмулятор"
+                } else {
+                    "Bluetooth"
+                },
+                false,
+                Message::Demo,
+            ))
+            .push(pill(
+                p,
+                icon!("plus"),
+                "Добавить",
+                true,
+                Message::Go(Page::Add),
+            ));
+        container(bar)
+            .center_y(64)
+            .padding([0, 24])
+            .width(Fill)
+            .style(move |_| container::Style::default().background(p.sidebar))
+            .into()
+    }
+}
+fn typeface_logo(p: Palette) -> View {
+    text("plugbay")
+        .size(26)
+        .font(Font {
+            weight: Weight::Bold,
+            ..Font::with_name(INTER)
+        })
+        .color(p.text)
+        .into()
 }
