@@ -9,6 +9,8 @@ pub mod design_tokens;
 #[cfg(feature = "gui")]
 mod gui;
 #[cfg(feature = "gui")]
+mod settings;
+#[cfg(feature = "gui")]
 mod theme;
 
 #[derive(Parser)]

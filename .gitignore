@@ -1,4 +1,5 @@
 /target/
+/dist/
 
 # Blender projects, backups, renders and diagnostic captures
 *.blend*

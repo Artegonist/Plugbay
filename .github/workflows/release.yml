@@ -1,0 +1,128 @@
+name: Draft release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to package and release as a draft
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon
+            os: macos-15
+            platform: macos
+            arch: aarch64
+          - label: Linux x86_64
+            os: ubuntu-24.04
+            platform: linux
+            arch: x86_64
+          - label: Linux ARM64
+            os: ubuntu-24.04-arm
+            platform: linux
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Install Linux development libraries
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes pkg-config libdbus-1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev libxcb1-dev libxcb-shm0-dev libxcb-render0-dev libxcb-randr0-dev libxcb-xfixes0-dev
+      - uses: dtolnay/rust-toolchain@1.88
+      - name: Add the Apple Silicon Rust target
+        if: matrix.platform == 'macos'
+        run: rustup target add aarch64-apple-darwin
+      - name: Build and package macOS app
+        if: matrix.platform == 'macos'
+        env:
+          VERSION: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          cargo build --release --locked -p plugbay-ui --target aarch64-apple-darwin
+          mkdir -p target/release
+          cp target/aarch64-apple-darwin/release/plugbay target/release/plugbay
+          packaging/macos/package.sh
+      - name: Build and package Linux archive
+        if: matrix.platform == 'linux'
+        env:
+          VERSION: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          cargo build --release --locked -p plugbay-ui
+          packaging/linux/package.sh '${{ matrix.arch }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            dist/Plugbay-*.zip
+            dist/Plugbay-*.dmg
+            dist/Plugbay-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  draft:
+    name: Assemble draft prerelease
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Verify an existing tag and prepare checksums
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            tag=$INPUT_TAG
+          else
+            tag=$REF_NAME
+          fi
+          case "$tag" in
+            v*) ;;
+            *) echo "Expected a version tag beginning with v" >&2; exit 1 ;;
+          esac
+          if ! git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$tag" >/dev/null; then
+            echo "Tag $tag does not exist. This workflow never creates version tags." >&2
+            exit 1
+          fi
+          sha256sum dist/Plugbay-* > dist/SHA256SUMS.txt
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Create or update only a draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
+            if [ "$state" != true ]; then
+              echo "Release $TAG already exists and is not a draft; refusing to change it." >&2
+              exit 1
+            fi
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --title "Plugbay $TAG" --notes-file - <<'NOTES'
+          ## Draft prerelease
+
+          Check `SHA256SUMS.txt` before installing. macOS packages are ad-hoc signed and are not notarized. Linux archives include a user-local installer. Emulator Mode is available from Settings; physical Bluetooth integrations remain experimental.
+          NOTES
+          fi

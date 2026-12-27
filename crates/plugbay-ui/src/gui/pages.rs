@@ -156,25 +156,13 @@ impl App {
         .spacing(18)
         .align_x(Center);
         if !self.demo && !self.state.scanning {
-            content = content.push(
-                row![
-                    pill(
-                        p,
-                        icon!("search"),
-                        "Начать поиск",
-                        true,
-                        Message::Do(Action::Scan)
-                    ),
-                    pill(
-                        p,
-                        icon!("sound"),
-                        "Запустить эмулятор",
-                        false,
-                        Message::Demo
-                    )
-                ]
-                .spacing(12),
-            );
+            content = content.push(pill(
+                p,
+                icon!("search"),
+                "Начать поиск",
+                true,
+                Message::Do(Action::Scan),
+            ));
         }
         hero(p, content).center_x(Fill).center_y(350).into()
     }
@@ -400,8 +388,15 @@ impl App {
                     ),
                     dot(p.online, 6.),
                     space().width(Fill),
-                    txt("Эмулятор", 13, p.secondary),
-                    toggle(p, self.demo, Message::Demo)
+                    txt(
+                        if self.demo {
+                            "Виртуальная сеть · Emulator Mode"
+                        } else {
+                            "Bluetooth · реальный режим"
+                        },
+                        13,
+                        p.secondary
+                    )
                 ]
                 .spacing(12)
                 .align_y(Center),
@@ -622,12 +617,6 @@ impl App {
                 "Открытие кейса и смена цвета часов",
                 self.visuals.enabled,
                 Message::Motion
-            ),
-            setting(
-                "Эмулятор",
-                "Переключение завершает текущие подключения",
-                self.demo,
-                Message::Demo
             )
         ]
         .spacing(28);
@@ -640,6 +629,81 @@ impl App {
             ))
         }
         let info=column![bold("Транспорт",17,p.text),txt(if self.demo{"Локальный эмулятор"}else{PLATFORM},14,p.secondary),txt(if self.demo{"Виртуальные устройства работают без доступа к Bluetooth. При повторном запуске настройки сбрасываются."}else{"Наушники: Bluetooth Classic. Часы: BLE GATT. Для подключения часов подтвердите сопряжение на их экране."},14,p.muted),pill(p,icon!("devices"),"Устройства",false,Message::Go(Page::Devices))].spacing(18);
+        let virtual_devices = column![
+            row![
+                dot(p.nearby, 6.),
+                txt(
+                    "HUAWEI FreeBuds 5i · заряд, ANC, эквалайзер",
+                    12,
+                    p.secondary
+                )
+            ]
+            .spacing(8)
+            .align_y(Center),
+            row![
+                dot(p.mint, 6.),
+                txt("CMF Buds Pro 2 · заряд, ANC, эквалайзер", 12, p.secondary)
+            ]
+            .spacing(8)
+            .align_y(Center),
+            row![
+                dot(p.iris, 6.),
+                txt(
+                    "CMF Watch Pro 2 · заряд, цвета корпуса и события",
+                    12,
+                    p.secondary
+                )
+            ]
+            .spacing(8)
+            .align_y(Center)
+        ]
+        .spacing(7);
+        let mut emulator = column![
+            row![
+                column![
+                    bold("Режим эмулятора", 15, p.text),
+                    txt(
+                        "Локальный симулятор с синтетическими показаниями для разработки, проверки интерфейса и скриншотов.",
+                        13,
+                        p.secondary
+                    )
+                ]
+                .spacing(8)
+                .width(Fill),
+                toggle(p, self.demo, Message::Demo)
+            ]
+            .spacing(16)
+            .align_y(Center),
+            txt(
+                "Режим нужен для разработки, проверки интерфейса и анимаций, а также скриншотов без Bluetooth-оборудования. Команды остаются локальными и не отправляются настоящим устройствам. Для обычного использования оставьте режим выключенным.",
+                13,
+                p.muted
+            ),
+            virtual_devices,
+            txt(
+                if self.demo {
+                    "Сейчас активны все три виртуальных устройства. Состояние можно сбросить отдельно."
+                } else {
+                    "При включении появятся FreeBuds 5i, Watch Pro 2 и Buds Pro 2. Изначально режим выключен; CLI-флаг --mock включает его при запуске для скриптов."
+                },
+                12,
+                p.secondary
+            )
+        ]
+        .spacing(14);
+        if self.demo {
+            emulator = emulator.push(pill(
+                p,
+                icon!("power"),
+                "Сбросить состояние эмулятора",
+                false,
+                Message::ResetDemo,
+            ));
+        }
+        let emulator = panel(
+            p,
+            column![bold("Разработка и проверка", 17, p.text), emulator].spacing(16),
+        );
         column![
             title(
                 p,
@@ -650,7 +714,8 @@ impl App {
                     p.muted
                 )
             ),
-            self.split(panel(p, options), panel(p, info))
+            self.split(panel(p, options), panel(p, info)),
+            emulator
         ]
         .spacing(20)
         .into()

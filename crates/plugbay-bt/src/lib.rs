@@ -383,6 +383,31 @@ impl Controller {
 mod tests {
     use super::*;
     use plugbay_core::{Equalizer, NoiseControlMode as Mode};
+
+    #[test]
+    fn native_manager_starts_without_virtual_devices() {
+        let hub = DeviceManager::new(false).unwrap();
+        assert!(hub.snapshot.devices.is_empty());
+        assert!(!hub.snapshot.bluetooth);
+    }
+
+    #[test]
+    fn emulator_manager_contains_only_the_three_virtual_devices() {
+        let mut hub = DeviceManager::new(true).unwrap();
+        assert_eq!(hub.snapshot.devices.len(), 3);
+        assert!(
+            hub.snapshot
+                .devices
+                .iter()
+                .all(|device| device.id.0.starts_with("mock-"))
+        );
+        let id = hub.snapshot.devices[0].id.clone();
+        hub.apply(Action::Level(id.clone(), 0, 3)).unwrap();
+        assert_eq!(hub.device(&id).unwrap().battery.left, Some(3));
+        let reset = DeviceManager::new(true).unwrap();
+        assert_eq!(reset.snapshot.devices[0].battery.left, Some(82));
+    }
+
     #[test]
     fn sessions_are_addressed_and_do_not_share_settings() {
         let mut hub = DeviceManager::new(true).unwrap();

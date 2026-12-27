@@ -1,6 +1,7 @@
 //! Plugbay v2. One view model for physical and simulated devices.
 use crate::{
     design_tokens::*,
+    settings::Settings,
     theme::{Mode, Theme},
 };
 use chrono::{Datelike, Local};
@@ -61,6 +62,7 @@ enum Message {
     Theme,
     Sidebar,
     Demo,
+    ResetDemo,
     Poll,
     Refresh,
     Changed(u64),
@@ -89,7 +91,7 @@ pub fn run(demo: bool) -> Result<(), String> {
     iced::application(move || App::new(demo), App::update, App::view)
         .title(|a: &App| {
             if a.demo {
-                "Plugbay · Эмулятор".to_string()
+                "Plugbay · Режим эмулятора".to_string()
             } else {
                 "Plugbay".to_string()
             }
@@ -173,6 +175,12 @@ impl App {
             eprintln!("plugbay: {e}");
             Theme::default()
         });
+        let demo = Settings::load()
+            .unwrap_or_else(|error| {
+                eprintln!("plugbay: {error}");
+                Settings::default()
+            })
+            .emulator_enabled(demo);
         let hub = Controller::spawn(demo);
         let mut app = Self {
             visuals: Visuals::default(),
@@ -287,12 +295,26 @@ impl App {
             }
             Message::Width(w) => self.width = w,
             Message::Demo => {
-                self.demo = !self.demo;
+                let demo = !self.demo;
+                if let Err(error) = Settings::save_emulator_mode(demo) {
+                    self.notice = Some(format!("Не удалось сохранить режим эмулятора: {error}"));
+                    return Task::none();
+                }
                 self.generation += 1;
                 self.selected = None;
                 self.navigate(Page::Overview);
-                self.hub = Controller::spawn(self.demo);
+                self.demo = demo;
+                self.hub = Controller::spawn(demo);
                 return self.listen();
+            }
+            Message::ResetDemo => {
+                if self.demo {
+                    self.generation += 1;
+                    self.selected = None;
+                    self.navigate(Page::Overview);
+                    self.hub = Controller::spawn(true);
+                    return self.listen();
+                }
             }
             Message::Changed(g) => {
                 if g == self.generation {
@@ -515,17 +537,25 @@ impl App {
         bar = bar
             .push(space().width(Fill))
             .push(search)
-            .push(pill(
-                p,
-                icon!("sound"),
-                if self.demo {
-                    "Эмулятор"
-                } else {
-                    "Bluetooth"
-                },
-                false,
-                Message::Demo,
-            ))
+            .push(if self.demo {
+                chip(
+                    row![dot(p.nearby, 7.), bold("ЭМУЛЯТОР", 12, p.text)]
+                        .spacing(8)
+                        .align_y(Center),
+                    fade(p.nearby, 0.12),
+                    18.,
+                )
+                .padding([9, 12])
+                .into()
+            } else {
+                pill(
+                    p,
+                    icon!("bt"),
+                    "Bluetooth",
+                    false,
+                    Message::Go(Page::Settings),
+                )
+            })
             .push(pill(
                 p,
                 icon!("plus"),
