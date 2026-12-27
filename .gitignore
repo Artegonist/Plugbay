@@ -1,1 +1,25 @@
 /target/
+
+# Local planning and workstation settings
+plans/
+*.plan.md
+.idea/
+.vscode/
+.mcp.json
+mcp.json
+.codex/
+.DS_Store
+
+# Credentials and private material
+.env
+.env.*
+secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+*password*
+*credentials*
+*.token
+*.secret
+*.secrets.*
