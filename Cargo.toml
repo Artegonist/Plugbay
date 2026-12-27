@@ -18,4 +18,8 @@ license = "GPL-3.0-only"
 plugbay-core = { path = "crates/plugbay-core" }
 plugbay-bt = { path = "crates/plugbay-bt" }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "rt-multi-thread", "io-util", "macros", "time"] }
+
+# Keep the first decode of the animation sheet fast in development builds too.
+[profile.dev.package.image-webp]
+opt-level = 2

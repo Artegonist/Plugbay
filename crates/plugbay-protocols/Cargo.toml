@@ -4,3 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dependencies]
+plugbay-core.workspace = true
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+sha2 = "0.10"
+hex-literal = "1"
+crc32fast = "1"
+subtle = "2"

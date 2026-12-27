@@ -1,121 +1,163 @@
-//! Локальный симулятор уровня устройства, без радиосвязи и файлов состояния.
-use plugbay_core::{
-    ActivityEvent, BatteryInfo, Connection, DeviceId, DeviceModel, DeviceState, NoiseControlMode,
-    Snapshot, Store,
+//! Device-side protocol peers. No access to the host snapshot or Bluetooth APIs.
+use plugbay_core::{DeviceModel, Equalizer, NoiseControlMode as Mode};
+use plugbay_protocols::{
+    Result, Transport, check, cmf_watch as w, drivers::*, huawei_freebuds as h, invalid,
+    nothing_cmf_buds as c,
 };
+use std::{collections::VecDeque, io};
 
-#[derive(Clone, Debug)]
-pub struct MockTransport {
-    pub store: Store,
+#[derive(Default)]
+enum Stage {
+    #[default]
+    Idle,
+    Pair(w::Key),
+    Phone(w::Key),
+    Nonce(w::Key),
+    Confirm(w::Key),
+    Clock(w::Key),
+    Active(w::Key),
 }
 
-impl Default for MockTransport {
-    fn default() -> Self {
-        let huawei = DeviceId("mock-freebuds".into());
-        let watch = DeviceId("mock-watch".into());
+pub struct MockTransport {
+    model: DeviceModel,
+    levels: [u8; 3],
+    mode: Mode,
+    preset: Equalizer,
+    stage: Stage,
+    queue: VecDeque<Vec<u8>>,
+}
+impl MockTransport {
+    pub fn new(model: DeviceModel, levels: [u8; 3]) -> Self {
         Self {
-            store: Store::new(Snapshot {
-                bluetooth: true,
-                devices: vec![
-                    DeviceState {
-                        id: huawei.clone(),
-                        model: DeviceModel::HuaweiFreeBuds5i,
-                        connection: Connection::Connected,
-                        battery: BatteryInfo {
-                            device: Some(82),
-                            left: Some(82),
-                            right: Some(79),
-                            case: Some(64),
-                        },
-                        anc: Some(NoiseControlMode::On),
-                    },
-                    DeviceState {
-                        id: watch,
-                        model: DeviceModel::CmfWatch2Pro,
-                        connection: Connection::Nearby,
-                        battery: BatteryInfo {
-                            device: Some(67),
-                            ..Default::default()
-                        },
-                        anc: None,
-                    },
-                    DeviceState {
-                        id: DeviceId("mock-cmf".into()),
-                        model: DeviceModel::CmfBuds2Pro,
-                        connection: Connection::Disconnected,
-                        battery: BatteryInfo::default(),
-                        anc: None,
-                    },
-                ],
-                activity: vec![
-                    ActivityEvent::Bluetooth { enabled: true },
-                    ActivityEvent::Connection {
-                        id: huawei,
-                        state: Connection::Connected,
-                    },
-                ],
-            }),
+            model,
+            levels,
+            mode: Mode::On,
+            preset: Equalizer::Default,
+            stage: Stage::Idle,
+            queue: VecDeque::new(),
         }
     }
-}
-
-impl MockTransport {
-    pub fn set_anc(&self, mode: NoiseControlMode) -> Result<(), &'static str> {
-        let mut found = false;
-        self.store.update(|s| {
-            let Some(d) = s
-                .devices
-                .iter_mut()
-                .find(|d| d.connection == Connection::Connected && d.anc.is_some())
-            else {
-                return false;
-            };
-            found = true;
-            if d.anc == Some(mode) {
-                return false;
+    pub fn set_level(&mut self, index: usize, level: u8) -> Result<()> {
+        check(level <= 100 && (index == 0 || self.model != DeviceModel::CmfWatch2Pro))?;
+        *self.levels.get_mut(index).ok_or_else(invalid)? = level;
+        Ok(())
+    }
+    fn freebuds(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        let p = h::parse(data)?;
+        match p.cmd {
+            h::BATTERY => h::frame(
+                p.cmd,
+                &[(1, &self.levels[..1]), (2, &self.levels), (3, &[0; 3])],
+            ),
+            h::ANC => h::frame(p.cmd, &[(1, &[0, huawei_mode(self.mode)])]),
+            h::EQ => h::frame(p.cmd, &[(2, &[eq_code(self.preset) + 1])]),
+            h::SET => {
+                let [mode, _] = p.get(1)? else {
+                    return Err(invalid());
+                };
+                self.mode = h::mode(*mode)?;
+                h::frame(p.cmd, &[])
             }
-            d.anc = Some(mode);
-            s.activity.push(ActivityEvent::NoiseControl {
-                id: d.id.clone(),
-                mode,
-            });
-            true
-        });
-        found
-            .then_some(())
-            .ok_or("Нет подключённых наушников с ANC")
+            h::SET_EQ => {
+                let [id] = p.get(1)? else {
+                    return Err(invalid());
+                };
+                self.preset = eq(id.wrapping_sub(1))?;
+                h::frame(p.cmd, &[])
+            }
+            _ => Err(invalid()),
+        }
+    }
+    fn buds(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        let codec = c::Profile::Modbus;
+        let (cmd, seq, payload) = codec.parse(data)?;
+        let [l, r, b] = self.levels;
+        let reply = match (cmd, payload) {
+            (c::BATTERY, []) => vec![3, 2, l, 3, r, 4, b],
+            (c::ANC, []) => vec![1, cmf_mode(self.mode), 0],
+            (c::EQ, []) => vec![eq_code(self.preset), 0],
+            (c::SET, [1, _, 0]) => {
+                self.mode = c::mode(payload)?;
+                vec![0]
+            }
+            (c::SET_EQ, [id, 0]) => {
+                self.preset = eq(*id)?;
+                vec![0]
+            }
+            _ => return Err(invalid()),
+        };
+        codec.frame(cmd & 0x7fff, seq, &reply)
+    }
+    fn watch(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>> {
+        if data == w::SHELL {
+            use std::fmt::Write;
+            let seed = rand::random::<w::Key>();
+            let mut line = String::from("GETSECRET:");
+            for b in seed {
+                write!(line, "{b:02x}").unwrap();
+            }
+            line.push_str(",OK\r\n");
+            self.stage = Stage::Pair(seed);
+            return Ok(Some(line.into_bytes()));
+        }
+        use Stage::*;
+        let stage = std::mem::take(&mut self.stage);
+        let key = match &stage {
+            Idle | Pair(_) => None,
+            Phone(k) | Nonce(k) | Confirm(k) | Clock(k) | Active(k) => Some(k),
+        };
+        let (op, d) = w::parse(data, key)?;
+        let (next, reply) = match (&stage, op, d.as_slice()) {
+            (Pair(seed), w::PAIR, proof) => {
+                let r1 = w::verify(proof, seed)?;
+                let r2 = rand::random();
+                let auth = w::derive(&[r1, r2].concat(), seed);
+                let mut message = w::frame(w::PROOF, &w::signed(&r2, seed), None)?;
+                message.truncate(message.len() - 4);
+                self.stage = Phone(auth);
+                return Ok(Some(message));
+            }
+            (Phone(k), w::PHONE, [0xa5, ..]) => (Nonce(*k), w::frame(w::MAC, &[0; 6], key)?),
+            (Nonce(k), w::NONCE, [0xa5]) => {
+                let n = rand::random::<w::Key>();
+                (Confirm(w::derive(&n, k)), w::frame(w::CHALLENGE, &n, key)?)
+            }
+            (Confirm(k), w::CONFIRM, [0xa5]) => (Clock(*k), w::frame(w::READY, &[1], key)?),
+            (Clock(k) | Active(k), w::CLOCK, bytes) if bytes.len() == 8 => {
+                self.stage = Active(*k);
+                return Ok(None);
+            }
+            (Active(k), w::BATTERY, [0xa5]) => {
+                (Active(*k), w::frame(w::BATTERY, &[self.levels[0], 0], key)?)
+            }
+            (Active(k), w::NOTIFY, bytes)
+                if bytes.len() >= 7 && 7 + usize::from(bytes[6]) <= bytes.len() =>
+            {
+                (Active(*k), w::frame(w::NOTIFIED, &[1], key)?)
+            }
+            _ => return Err(invalid()),
+        };
+        self.stage = next;
+        Ok(Some(reply))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn emits_only_actual_changes() {
-        let mock = MockTransport::default();
-        let mut rx = mock.store.subscribe();
-        mock.set_anc(NoiseControlMode::On).unwrap();
-        assert!(!rx.has_changed().unwrap());
-        mock.set_anc(NoiseControlMode::Transparency).unwrap();
-        assert!(rx.has_changed().unwrap());
-        let state = rx.borrow_and_update();
-        assert_eq!(state.devices[0].anc, Some(NoiseControlMode::Transparency));
-        assert_eq!(state.devices[1].anc, None);
-        assert!(matches!(
-            state.activity.last(),
-            Some(ActivityEvent::NoiseControl {
-                mode: NoiseControlMode::Transparency,
-                ..
-            })
-        ));
+impl Transport for MockTransport {
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        check(self.queue.len() < 16)?;
+        let reply = match self.model {
+            DeviceModel::HuaweiFreeBuds5i => Some(self.freebuds(data)?),
+            DeviceModel::CmfBuds2Pro => Some(self.buds(data)?),
+            DeviceModel::CmfWatch2Pro => self.watch(data)?,
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        };
+        if let Some(bytes) = reply {
+            self.queue.push_back(bytes)
+        }
+        Ok(())
     }
-    #[test]
-    fn never_targets_disconnected_buds_or_a_watch() {
-        let mock = MockTransport::default();
-        mock.store.update(|s| {
-            s.devices.remove(0);
-            true
-        });
-        assert!(mock.set_anc(NoiseControlMode::Off).is_err());
+    fn read(&mut self) -> Result<Vec<u8>> {
+        self.queue
+            .pop_front()
+            .ok_or(io::ErrorKind::WouldBlock.into())
     }
 }

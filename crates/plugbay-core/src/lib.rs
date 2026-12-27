@@ -6,23 +6,8 @@ use tokio::sync::watch;
 #[serde(transparent)]
 pub struct DeviceId(pub String);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub enum DeviceModel {
-    HuaweiFreeBuds5i,
-    CmfBuds2Pro,
-    CmfWatch2Pro,
-}
-
-impl DeviceModel {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::HuaweiFreeBuds5i => "HUAWEI FreeBuds 5i",
-            Self::CmfBuds2Pro => "CMF Buds 2 Pro",
-            Self::CmfWatch2Pro => "CMF Watch 2 Pro",
-        }
-    }
-}
-
+mod devices;
+pub use devices::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NoiseControlMode {
@@ -54,11 +39,24 @@ pub struct DeviceState {
     pub connection: Connection,
     pub battery: BatteryInfo,
     pub anc: Option<NoiseControlMode>,
+    pub eq: Option<Equalizer>,
+    pub bass: Option<bool>,
+    pub latency: Option<bool>,
+    pub name: String,
+    pub capabilities: DeviceCapabilities,
+    pub last_sync: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ActivityEvent {
+    Setting {
+        id: DeviceId,
+        label: String,
+    },
+    System {
+        label: String,
+    },
     Bluetooth {
         enabled: bool,
     },
@@ -80,9 +78,29 @@ pub enum ActivityEvent {
 pub struct Snapshot {
     pub bluetooth: bool,
     pub devices: Vec<DeviceState>,
-    pub activity: Vec<ActivityEvent>,
+    pub activity: Vec<Event>,
+    pub scanning: bool,
+    pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Event {
+    pub time: u64,
+    #[serde(flatten)]
+    pub event: ActivityEvent,
+}
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+impl Snapshot {
+    pub fn log(&mut self, event: ActivityEvent) {
+        self.activity.insert(0, Event { time: now(), event });
+        self.activity.truncate(100);
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Store(watch::Sender<Snapshot>);
 

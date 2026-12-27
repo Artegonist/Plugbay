@@ -7,3 +7,18 @@ license.workspace = true
 
 [dependencies]
 plugbay-core.workspace = true
+plugbay-protocols = { path = "../plugbay-protocols" }
+tokio.workspace = true
+btleplug = "0.11"
+uuid = "1"
+futures = "0.3"
+rand = "0.9"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bluer = { version = "0.17", features = ["bluetoothd", "rfcomm"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-io-bluetooth = "0.3.2"
+objc2 = "0.6"
+objc2-foundation = "0.3"

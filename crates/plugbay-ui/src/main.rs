@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use plugbay_bt::MockTransport;
+use plugbay_bt::{Action, DeviceManager};
 use plugbay_core::{Connection, NoiseControlMode};
 use serde::Serialize;
 use std::process::ExitCode;
@@ -15,7 +15,7 @@ mod theme;
 #[command(
     name = "plugbay",
     version,
-    about = "Plugbay — предпросмотр интерфейса Bluetooth"
+    about = "Plugbay — центр управления устройствами"
 )]
 struct Args {
     /// Использовать демонстрационные устройства в памяти
@@ -61,8 +61,8 @@ struct Status {
     snapshot: plugbay_core::Snapshot,
 }
 
-fn status(mock: &MockTransport) -> Status {
-    let snapshot = mock.store.snapshot();
+fn status(mock: &DeviceManager) -> Status {
+    let snapshot = mock.snapshot.clone();
     let text = snapshot
         .devices
         .iter()
@@ -92,12 +92,14 @@ fn status(mock: &MockTransport) -> Status {
 }
 
 fn run(args: Args) -> Result<(), String> {
-    if !args.mock {
-        return Err(
-            "Реальный Bluetooth пока не подключён. Для демонстрации укажите --mock.".into(),
-        );
+    #[cfg(feature = "gui")]
+    if args.command.is_none() {
+        return gui::run(args.mock);
     }
-    let mock = MockTransport::default();
+    if !args.mock {
+        return Err("Для CLI укажите --mock. Физические устройства подключаются в окне.".into());
+    }
+    let mut mock = DeviceManager::new(true).map_err(|e| e.to_string())?;
     match args.command {
         Some(Command::Status { json: false }) => {
             println!("Демонстрация\n{}", status(&mock).tooltip)
@@ -107,16 +109,15 @@ fn run(args: Args) -> Result<(), String> {
             serde_json::to_string(&status(&mock)).map_err(|e| e.to_string())?
         ),
         Some(Command::Anc { mode }) => {
-            mock.set_anc(mode.into())?;
+            let id = mock.snapshot.devices[0].id.clone();
+            mock.apply(Action::Request(id, plugbay_core::Command::Anc(mode.into())))
+                .map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string(&status(&mock)).map_err(|e| e.to_string())?
             );
         }
         None => {
-            #[cfg(feature = "gui")]
-            gui::run(mock)?;
-            #[cfg(not(feature = "gui"))]
             return Err("Сборка без окна. Укажите status --json или anc <режим>.".into());
         }
     }

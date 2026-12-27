@@ -29,10 +29,11 @@ fn status_is_one_waybar_record() {
         status["tooltip"]
             .as_str()
             .unwrap()
-            .contains("CMF Watch 2 Pro")
+            .contains("CMF Watch Pro 2")
     );
     assert_eq!(status["devices"][0]["battery"]["case"], 64);
-    assert!(status["devices"][2]["battery"]["device"].is_null());
+    assert_eq!(status["devices"][2]["battery"]["case"], 94);
+    assert!(status["devices"][1]["battery"]["case"].is_null());
 }
 
 #[test]

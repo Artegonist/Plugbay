@@ -1,1 +1,46 @@
 /target/
+
+# Blender projects, backups, renders and diagnostic captures
+*.blend*
+*.dump
+*.dmp
+*.pcap
+*.pcapng
+*.btsnoop
+*.log
+/build/nebula_black/
+/renders/
+
+# Local planning and workstation settings
+plans/
+*.plan.md
+.idea/
+.vscode/
+.mcp.json
+mcp.json
+.codex/
+.DS_Store
+
+# Credentials and private material
+.env*
+secrets/
+id_rsa
+id_ed25519
+id_ecdsa
+id_dsa
+*.ppk
+*.key
+*.pem
+*.p12
+*.pfx
+*password*
+*credentials*
+*.token
+*.secret
+*.secrets.*
+*.secret.*
+*.token.*
+token.json
+tokens.json
+secret.json
+secrets.json
