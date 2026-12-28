@@ -2646,6 +2646,7 @@ name = "plugbay-bt"
 version = "0.1.0"
 dependencies = [
  "bluer",
+ "bluez-async",
  "btleplug",
  "chrono",
  "futures",

@@ -335,18 +335,25 @@ impl App {
             }
             Message::Poll => self.poll = !self.poll,
             Message::Refresh => {
-                if !self.state.scanning && self.state.devices.iter().any(connected) {
+                if !self.state.scanning
+                    && !self
+                        .state
+                        .devices
+                        .iter()
+                        .any(|d| d.connection == Connection::Connecting)
+                    && self.state.devices.iter().any(connected)
+                {
                     let _ = self.hub.send(Action::Refresh);
                 }
             }
             Message::Do(action) => {
-                if !self.state.scanning {
-                    self.notice = self
-                        .hub
-                        .send(action)
-                        .err()
-                        .map(|_| "Транспорт занят. Повторите действие".into());
-                }
+                self.notice = self.hub.send(action).err().map(|error| {
+                    if error.kind() == std::io::ErrorKind::WouldBlock {
+                        "Очередь команд заполнена. Повторите действие".into()
+                    } else {
+                        "Обработчик Bluetooth остановлен. Перезапустите приложение".into()
+                    }
+                });
             }
         }
         Task::none()

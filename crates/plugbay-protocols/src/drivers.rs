@@ -170,7 +170,10 @@ fn request(
     for _ in 0..8 {
         let (code, data) = w::parse(&link.read()?, key)?;
         if code == 0xffffa061 {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "CMF Watch: запрос отклонён (0xffffa061)",
+            ));
         }
         if code == expected {
             return Ok(data);

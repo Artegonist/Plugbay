@@ -1,14 +1,19 @@
-use crate::{DeviceId, Model, Result, Transport};
+use crate::{DeviceId, Model, Transport};
 use btleplug::{
     api::{
-        Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter,
-        ValueNotification, WriteType,
+        Central, CentralState, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
+        ScanFilter, ValueNotification, WriteType,
     },
     platform::{Adapter, Manager, Peripheral},
 };
 use futures::{Stream, StreamExt};
 use plugbay_protocols::{check, cmf_watch as w};
-use std::{collections::HashMap, io, pin::Pin, time::Duration};
+use std::{
+    collections::HashMap,
+    io::{self, ErrorKind, Result},
+    pin::Pin,
+    time::Duration,
+};
 use uuid::Uuid;
 
 #[cfg(target_os = "macos")]
@@ -19,17 +24,54 @@ mod classic;
 mod classic;
 pub use classic::PLATFORM;
 
-type Found = Vec<(DeviceId, Model)>;
-fn failed<T>(_: T) -> io::Error {
-    io::ErrorKind::NotConnected.into()
+pub(super) type Found = Vec<(DeviceId, Model)>;
+
+pub(super) struct Scan {
+    pub classic: Result<Found>,
+    pub ble: Result<Found>,
 }
+
+fn ble_error(error: btleplug::Error) -> io::Error {
+    use btleplug::Error as BleError;
+    let kind = match &error {
+        BleError::PermissionDenied => ErrorKind::PermissionDenied,
+        BleError::DeviceNotFound | BleError::InvalidBDAddr(_) => ErrorKind::NotFound,
+        BleError::NotConnected => ErrorKind::NotConnected,
+        BleError::TimedOut(_) => ErrorKind::TimedOut,
+        BleError::UnexpectedCallback
+        | BleError::UnexpectedCharacteristic
+        | BleError::NoSuchCharacteristic
+        | BleError::Uuid(_) => ErrorKind::InvalidData,
+        BleError::NotSupported(_) => ErrorKind::Unsupported,
+        BleError::RuntimeError(message) if message == "Device disconnected" => {
+            ErrorKind::NotConnected
+        }
+        BleError::Other(source) => {
+            if let Some(io) = source.downcast_ref::<io::Error>() {
+                io.kind()
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    classic::ble_error_kind(source.as_ref())
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    ErrorKind::Other
+                }
+            }
+        }
+        _ => ErrorKind::Other,
+    };
+    io::Error::new(kind, error)
+}
+
 fn wait<T>(seconds: u64, work: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::runtime::Handle::try_current()
-        .map_err(failed)?
+        .map_err(io::Error::other)?
         .block_on(async {
             tokio::time::timeout(Duration::from_secs(seconds), work)
                 .await
-                .map_err(|_| io::ErrorKind::TimedOut)?
+                .map_err(|error| io::Error::new(ErrorKind::TimedOut, error))?
         })
 }
 fn model(name: &str) -> Option<Model> {
@@ -52,55 +94,56 @@ pub(super) struct Radio {
     watches: HashMap<DeviceId, Peripheral>,
 }
 impl Radio {
-    pub(super) fn scan(&mut self) -> Result<Found> {
+    async fn powered_adapter(&self) -> Result<&Adapter> {
+        let adapter = self.adapter.as_ref().ok_or(ErrorKind::AddrNotAvailable)?;
+        if adapter.adapter_state().await.map_err(ble_error)? == CentralState::PoweredOff {
+            return Err(ErrorKind::NetworkDown.into());
+        }
+        Ok(adapter)
+    }
+
+    pub(super) fn scan(&mut self) -> Scan {
         let classic = classic::scan();
         let ble = wait(12, async {
             if self.adapter.is_none() {
                 self.adapter = Manager::new()
                     .await
-                    .map_err(failed)?
+                    .map_err(ble_error)?
                     .adapters()
                     .await
-                    .map_err(failed)?
+                    .map_err(ble_error)?
                     .into_iter()
                     .next();
             }
-            let adapter = self.adapter.as_ref().ok_or(io::ErrorKind::NotFound)?;
+            let adapter = self.powered_adapter().await?;
             adapter
                 .start_scan(ScanFilter::default())
                 .await
-                .map_err(failed)?;
+                .map_err(ble_error)?;
             tokio::time::sleep(Duration::from_secs(4)).await;
-            adapter.stop_scan().await.map_err(failed)?;
+            adapter.stop_scan().await.map_err(ble_error)?;
             let mut found = HashMap::new();
-            for peer in adapter.peripherals().await.map_err(failed)? {
-                if let Ok(Some(props)) = peer.properties().await
+            for peer in adapter.peripherals().await.map_err(ble_error)? {
+                if let Some(props) = peer.properties().await.map_err(ble_error)?
                     && props.local_name.as_deref().and_then(model) == Some(Model::CmfWatch2Pro)
                 {
                     found.insert(DeviceId(peer.id().to_string()), peer);
                 }
             }
-            Ok(found)
-        });
-        let mut devices = match classic {
-            Ok(d) => d,
-            Err(e) if ble.is_err() => return Err(e),
-            Err(_) => vec![],
-        };
-        if let Ok(found) = ble {
             self.watches = found;
-            devices.extend(
-                self.watches
-                    .keys()
-                    .cloned()
-                    .map(|id| (id, Model::CmfWatch2Pro)),
-            );
-        }
-        Ok(devices)
+            Ok(self
+                .watches
+                .keys()
+                .cloned()
+                .map(|id| (id, Model::CmfWatch2Pro))
+                .collect())
+        });
+        Scan { classic, ble }
     }
     pub(super) fn open(&self, id: &DeviceId, model: Model) -> Result<Box<dyn Transport>> {
         if model == Model::CmfWatch2Pro {
             let peer = self.watches.get(id).ok_or(io::ErrorKind::NotFound)?.clone();
+            wait(3, self.powered_adapter())?;
             return Ok(Box::new(Ble::open(peer)?));
         }
         classic::open(id, model)
@@ -156,8 +199,8 @@ struct Ble {
 impl Ble {
     fn open(peer: Peripheral) -> Result<Self> {
         let result = wait(15, async {
-            peer.connect().await.map_err(failed)?;
-            peer.discover_services().await.map_err(failed)?;
+            peer.connect().await.map_err(ble_error)?;
+            peer.discover_services().await.map_err(ble_error)?;
             let get = |id| {
                 peer.characteristics()
                     .into_iter()
@@ -166,11 +209,11 @@ impl Ble {
                             && (matches!(id, w::SHELL_RX | w::SHELL_TX)
                                 || c.service_uuid == Uuid::from_u128(w::SERVICE))
                     })
-                    .ok_or(io::ErrorKind::NotFound)
+                    .ok_or_else(|| ble_error(btleplug::Error::NoSuchCharacteristic))
             };
-            let events = peer.notifications().await.map_err(failed)?;
+            let events = peer.notifications().await.map_err(ble_error)?;
             for id in [w::SHELL_RX, w::RX] {
-                peer.subscribe(&get(id)?).await.map_err(failed)?;
+                peer.subscribe(&get(id)?).await.map_err(ble_error)?;
             }
             Ok(Self {
                 peer: peer.clone(),
@@ -183,7 +226,7 @@ impl Ble {
             })
         });
         if result.is_err() {
-            let _ = wait(3, async { peer.disconnect().await.map_err(failed) });
+            let _ = wait(3, async { peer.disconnect().await.map_err(ble_error) });
         }
         result
     }
@@ -203,7 +246,7 @@ impl Transport for Ble {
             WriteType::WithoutResponse
         };
         wait(5, async {
-            self.peer.write(c, frame, kind).await.map_err(failed)
+            self.peer.write(c, frame, kind).await.map_err(ble_error)
         })
     }
     fn read(&mut self) -> Result<Vec<u8>> {
@@ -224,7 +267,10 @@ impl Transport for Ble {
                     shell.extend(v.value);
                     check(shell.len() <= 256)?;
                     if shell.trim_ascii_end().ends_with(b"ERROR") {
-                        return Err(io::ErrorKind::PermissionDenied.into());
+                        return Err(io::Error::new(
+                            ErrorKind::ConnectionRefused,
+                            "CMF Watch: команда отклонена (ERROR)",
+                        ));
                     }
                     if shell.trim_ascii_end().ends_with(b"OK") {
                         return Ok(shell);
@@ -239,13 +285,56 @@ impl Transport for Ble {
 }
 impl Drop for Ble {
     fn drop(&mut self) {
-        let _ = wait(3, async { self.peer.disconnect().await.map_err(failed) });
+        let _ = wait(3, async { self.peer.disconnect().await.map_err(ble_error) });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TransportError;
+
+    #[test]
+    fn ble_preserves_native_error_and_distinguishes_missing_service_from_missing_device() {
+        let error = TransportError::from(ble_error(btleplug::Error::NoSuchCharacteristic));
+        assert!(matches!(
+            std::error::Error::source(&error).and_then(|e| e.downcast_ref::<btleplug::Error>()),
+            Some(btleplug::Error::NoSuchCharacteristic)
+        ));
+        assert!(matches!(error, TransportError::Protocol(_)));
+        assert!(matches!(
+            TransportError::from(ble_error(btleplug::Error::DeviceNotFound)),
+            TransportError::DeviceNotFound(_)
+        ));
+    }
+
+    #[test]
+    fn unknown_backend_failure_is_not_a_disconnect() {
+        let error = TransportError::from(ble_error(btleplug::Error::RuntimeError(
+            "native detail".into(),
+        )));
+        assert!(matches!(error, TransportError::Other(_)));
+        assert!(error.to_string().contains("native detail"));
+        assert!(!error.message().contains("native detail"));
+    }
+
+    #[test]
+    fn wait_preserves_elapsed_as_the_cause() {
+        // `wait` enters via Handle::block_on; a worker must drive the timer.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let error = wait::<()>(0, std::future::pending()).unwrap_err();
+        assert!(error.get_ref().unwrap().is::<tokio::time::error::Elapsed>());
+        assert!(matches!(
+            TransportError::from(error),
+            TransportError::Timeout(_)
+        ));
+    }
+
     #[test]
     fn fragmented_and_coalesced() {
         for (m, wire) in [

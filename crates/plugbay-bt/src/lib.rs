@@ -1,6 +1,8 @@
 //! Host sessions, a bounded worker for iced, and interchangeable wire transports.
+mod error;
 mod mock;
 mod radio;
+pub use error::TransportError;
 pub use mock::MockTransport;
 use plugbay_core::{
     ActivityEvent as Event, Command, Connection, DeviceId, DeviceModel as Model, DeviceState,
@@ -11,9 +13,11 @@ pub use plugbay_protocols::{DeviceDriver, Transport};
 pub use radio::PLATFORM;
 use std::{
     collections::HashMap,
-    io::{self, Result},
+    io,
     sync::mpsc::{self, SyncSender},
 };
+
+type Result<T> = std::result::Result<T, TransportError>;
 
 pub fn clock() -> Command {
     let t = chrono::Local::now();
@@ -40,12 +44,14 @@ struct Session {
     driver: Box<dyn DeviceDriver>,
 }
 impl Session {
-    fn new(model: Model, mut link: Link) -> Result<Self> {
+    fn new(model: Model, mut link: Link, mut step: impl FnMut(&str)) -> Result<Self> {
         let driver: Box<dyn DeviceDriver> = match model {
             Model::HuaweiFreeBuds5i => Box::new(FreeBuds),
             Model::CmfBuds2Pro => Box::new(B172::default()),
             Model::CmfWatch2Pro => {
+                step("Сопряжение: подтвердите запрос на часах");
                 let mut watch = Watch::pair(link.transport(), rand::random())?;
+                step("Синхронизация времени");
                 watch.execute(link.transport(), clock())?;
                 Box::new(watch)
             }
@@ -57,7 +63,9 @@ impl Session {
         if !self.driver.capabilities().supports(op) {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        self.driver.execute(self.link.transport(), op)
+        self.driver
+            .execute(self.link.transport(), op)
+            .map_err(Into::into)
     }
 }
 
@@ -74,6 +82,7 @@ pub enum Action {
 
 pub struct DeviceManager {
     pub snapshot: Snapshot,
+    scan_warning: Option<(&'static str, TransportError)>,
     sessions: HashMap<DeviceId, Session>,
     demo: bool,
     radio: radio::Radio,
@@ -82,6 +91,7 @@ impl DeviceManager {
     pub fn new(demo: bool) -> Result<Self> {
         let mut hub = Self {
             snapshot: Snapshot::default(),
+            scan_warning: None,
             sessions: HashMap::new(),
             demo,
             radio: Default::default(),
@@ -98,7 +108,7 @@ impl DeviceManager {
             ] {
                 let id = DeviceId(id.into());
                 hub.register(id.clone(), model);
-                hub.connect(&id)?;
+                hub.connect(&id, &|_| {})?;
             }
         }
         Ok(hub)
@@ -128,10 +138,20 @@ impl DeviceManager {
             .find(|d| d.id == *id)
             .ok_or(io::ErrorKind::NotFound.into())
     }
-    fn connect(&mut self, id: &DeviceId) -> Result<()> {
+    fn connect(&mut self, id: &DeviceId, publish: &impl Fn(&Snapshot)) -> Result<()> {
         if self.sessions.contains_key(id) {
             return Ok(());
         }
+        let d = self.device(id)?;
+        let previous = d.connection;
+        d.connection = Connection::Connecting;
+        let result = self.establish(id, publish);
+        if result.is_err() {
+            self.device(id)?.connection = previous;
+        }
+        result
+    }
+    fn establish(&mut self, id: &DeviceId, publish: &impl Fn(&Snapshot)) -> Result<()> {
         let d = self.device(id)?;
         let model = d.model;
         let defaults = match model {
@@ -145,31 +165,56 @@ impl DeviceManager {
             b.right.unwrap_or(defaults[1]),
             b.case.unwrap_or(defaults[2]),
         ];
+        let mut step = |label: &str| {
+            self.snapshot.log(Event::ConnectionStep {
+                id: id.clone(),
+                label: label.into(),
+            });
+            publish(&self.snapshot);
+        };
         let link = if self.demo {
+            step("Открытие виртуального соединения");
             Link::Virtual(MockTransport::new(model, levels))
         } else {
+            step(match model {
+                Model::CmfWatch2Pro => "Подключение BLE и поиск сервисов GATT",
+                Model::CmfBuds2Pro => "Поиск сервиса SDP и открытие канала RFCOMM",
+                _ => "Открытие канала Bluetooth Classic (RFCOMM)",
+            });
             Link::Native(self.radio.open(id, model)?)
         };
-        let mut session = Session::new(model, link)?;
+        let mut session = Session::new(model, link, &mut step)?;
         let caps = session.driver.capabilities();
+        step("Запрос уровня заряда");
         let Report::Battery(battery) = session.request(Command::Battery)? else {
             return Err(io::ErrorKind::InvalidData.into());
         };
+        let mut anc = None;
+        let mut eq = None;
+        for (enabled, op, name) in [
+            (caps.anc, Command::ReadAnc, "Чтение режима шумоподавления"),
+            (caps.equalizer, Command::ReadEq, "Чтение эквалайзера"),
+        ] {
+            if !enabled {
+                continue;
+            }
+            step(name);
+            match session.request(op) {
+                Ok(Report::Anc(mode)) => anc = Some(mode),
+                Ok(Report::Eq(preset)) => eq = Some(preset),
+                // An optional setting can time out on firmware that still reports battery.
+                Err(error) if !error.link_lost() => step(&format!("{name}: {}", error.message())),
+                Err(error) => return Err(error),
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
         let d = self.device(id)?;
         d.capabilities = caps;
         d.battery = battery.clone();
         d.connection = Connection::Connected;
         d.last_sync = Some(now());
-        if caps.anc
-            && let Ok(Report::Anc(mode)) = session.request(Command::ReadAnc)
-        {
-            d.anc = Some(mode)
-        }
-        if caps.equalizer
-            && let Ok(Report::Eq(eq)) = session.request(Command::ReadEq)
-        {
-            d.eq = Some(eq)
-        }
+        d.anc = anc;
+        d.eq = eq;
         self.sessions.insert(id.clone(), session);
         self.snapshot.log(Event::Battery {
             id: id.clone(),
@@ -200,16 +245,7 @@ impl DeviceManager {
     }
     fn request(&mut self, id: DeviceId, op: Command) -> Result<()> {
         let report = match self.session(&id)?.request(op) {
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::NotConnected
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::TimedOut
-                ) =>
-            {
+            Err(e) if e.link_lost() || matches!(e, TransportError::Timeout(_)) => {
                 self.disconnect(&id)?;
                 return Err(e);
             }
@@ -256,9 +292,85 @@ impl DeviceManager {
         self.snapshot.log(event);
         Ok(())
     }
+
+    /// Failed backend and native cause if the most recent scan was only partially successful.
+    pub fn scan_warning(&self) -> Option<(&'static str, &TransportError)> {
+        self.scan_warning
+            .as_ref()
+            .map(|(backend, error)| (*backend, error))
+    }
+
+    fn merge_scan(&mut self, scan: radio::Scan) -> Result<()> {
+        self.scan_warning = None;
+        self.snapshot.error = None;
+        let (found, warning) = match (scan.classic, scan.ble) {
+            (Ok(mut classic), Ok(ble)) => {
+                classic.extend(ble);
+                (classic, None)
+            }
+            (Ok(found), Err(e)) => (found, Some(("BLE", e))),
+            (Err(e), Ok(found)) => (found, Some(("Bluetooth Classic", e))),
+            (Err(classic), Err(ble)) => {
+                self.snapshot.bluetooth = !self.sessions.is_empty();
+                return Err(TransportError::Scan {
+                    classic: Box::new(classic.into()),
+                    ble: Box::new(ble.into()),
+                });
+            }
+        };
+        self.snapshot.bluetooth = true;
+        self.snapshot
+            .devices
+            .retain(|d| self.sessions.contains_key(&d.id));
+        for (id, model) in found {
+            self.register(id, model);
+        }
+        if let Some((transport, error)) = warning {
+            let error = TransportError::from(error);
+            let label = format!("Поиск {transport}: {}", error.message());
+            self.scan_warning = Some((transport, error));
+            self.snapshot.log(Event::System {
+                label: label.clone(),
+            });
+            self.snapshot.error = Some(label);
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, action: Action) -> Result<()> {
+        self.apply_with_progress(action, |_| {})
+    }
+
+    fn apply_with_progress(&mut self, action: Action, publish: impl Fn(&Snapshot)) -> Result<()> {
+        self.snapshot.error = None;
+        let connecting = match &action {
+            Action::Connect(id) => Some(id.clone()),
+            _ => None,
+        };
+        let result = self.execute(action, &publish);
+        if let Err(error) = &result {
+            let label = error.message();
+            if let Some(id) = connecting {
+                self.snapshot.error = Some(match self.device(&id) {
+                    Ok(d) => format!("{}: {label}", d.model.name()),
+                    Err(_) => label.clone(),
+                });
+                self.snapshot.log(Event::ConnectionStep {
+                    id,
+                    label: format!("Не удалось подключиться: {label}"),
+                });
+            } else {
+                self.snapshot.error = Some(label.clone());
+                self.snapshot.log(Event::System { label });
+            }
+        }
+        publish(&self.snapshot);
+        result
+    }
+
+    fn execute(&mut self, action: Action, publish: &impl Fn(&Snapshot)) -> Result<()> {
         match action {
-            Action::Connect(id) => self.connect(&id),
+            Action::Connect(id) => self.connect(&id, publish),
             Action::Disconnect(id) => self.disconnect(&id),
             Action::Request(id, op) => self.request(id, op),
             Action::Level(id, index, level) => {
@@ -270,14 +382,11 @@ impl DeviceManager {
             }
             Action::Scan => {
                 if !self.demo {
-                    let found = self.radio.scan()?;
-                    self.snapshot.bluetooth = true;
-                    self.snapshot
-                        .devices
-                        .retain(|d| self.sessions.contains_key(&d.id));
-                    for (id, model) in found {
-                        self.register(id, model)
-                    }
+                    self.snapshot.scanning = true;
+                    publish(&self.snapshot);
+                    let scan = self.radio.scan();
+                    self.snapshot.scanning = false;
+                    self.merge_scan(scan)?;
                 }
                 self.snapshot.log(Event::System {
                     label: format!(
@@ -313,10 +422,7 @@ pub struct Controller {
 }
 impl Controller {
     pub fn spawn(demo: bool) -> Self {
-        let store = Store::new(Snapshot {
-            scanning: !demo,
-            ..Default::default()
-        });
+        let store = Store::new(Snapshot::default());
         let output = store.clone();
         let (sender, rx) = mpsc::sync_channel(16);
         std::thread::spawn(move || {
@@ -328,54 +434,37 @@ impl Controller {
                 };
                 let _guard = runtime.as_ref().map(|rt| rt.enter());
                 let mut manager = DeviceManager::new(demo)?;
-                let publish = |hub: &DeviceManager| {
+                let publish = |snapshot: &Snapshot| {
                     output.update(|s| {
-                        *s = hub.snapshot.clone();
+                        *s = snapshot.clone();
                         true
-                    })
-                };
-                publish(&manager);
-                for action in rx {
-                    let busy = matches!(action, Action::Scan | Action::Connect(_));
-                    if busy {
-                        manager.snapshot.scanning = true;
-                        publish(&manager);
-                    }
-                    let result = manager.apply(action);
-                    manager.snapshot.scanning = false;
-                    manager.snapshot.error = result.err().map(|e| {
-                        match e.kind() {
-                            io::ErrorKind::PermissionDenied => {
-                                "Нет разрешения Bluetooth или сопряжение отклонено"
-                            }
-                            io::ErrorKind::TimedOut => "Устройство не ответило вовремя",
-                            io::ErrorKind::NotConnected => "Устройство отключено",
-                            io::ErrorKind::InvalidData => "Неожиданный ответ устройства",
-                            _ => "Нет связи. Проверьте Bluetooth и сопряжение",
-                        }
-                        .to_string()
                     });
-                    if let Some(label) = manager.snapshot.error.clone() {
-                        manager.snapshot.log(Event::System { label });
-                    }
-                    publish(&manager);
+                };
+                publish(&manager.snapshot);
+                for action in rx {
+                    // The last publication includes the action's diagnostic, if any.
+                    let _ = manager.apply_with_progress(action, publish);
                 }
                 Ok(())
             };
-            if work().is_err() {
+            if let Err(error) = work() {
                 output.update(|s| {
-                    s.scanning = false;
-                    s.error = Some("Ошибка запуска транспорта".into());
+                    let label = format!("Ошибка запуска транспорта: {}", error.message());
+                    s.log(Event::System {
+                        label: label.clone(),
+                    });
+                    s.error = Some(label);
                     true
                 });
             }
         });
         Self { store, sender }
     }
-    pub fn send(&self, action: Action) -> Result<()> {
-        self.sender
-            .try_send(action)
-            .map_err(|_| io::ErrorKind::WouldBlock.into())
+    pub fn send(&self, action: Action) -> io::Result<()> {
+        self.sender.try_send(action).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+            mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
+        })
     }
 }
 
@@ -389,6 +478,105 @@ mod tests {
         let hub = DeviceManager::new(false).unwrap();
         assert!(hub.snapshot.devices.is_empty());
         assert!(!hub.snapshot.bluetooth);
+    }
+
+    #[test]
+    fn partial_scan_keeps_devices_and_names_the_failed_transport() {
+        let mut manager = DeviceManager::new(false).unwrap();
+        for (model, failed) in [
+            (Model::HuaweiFreeBuds5i, "BLE"),
+            (Model::CmfWatch2Pro, "Bluetooth Classic"),
+        ] {
+            let found = Ok(vec![(DeviceId("found".into()), model)]);
+            let denied = Err(io::ErrorKind::PermissionDenied.into());
+            let (classic, ble) = if model == Model::CmfWatch2Pro {
+                (denied, found)
+            } else {
+                (found, denied)
+            };
+            manager.merge_scan(radio::Scan { classic, ble }).unwrap();
+            assert!(manager.snapshot.bluetooth);
+            assert_eq!(manager.snapshot.devices.len(), 1);
+            assert_eq!(manager.snapshot.devices[0].model, model);
+            let warning = manager.snapshot.error.as_deref().unwrap();
+            assert!(warning.contains(failed) && warning.contains("разрешения"));
+            assert!(
+                matches!(manager.scan_warning(), Some((backend, TransportError::PermissionDenied(_))) if backend == failed)
+            );
+            assert!(
+                matches!(&manager.snapshot.activity[0].event, Event::System { label } if label == warning)
+            );
+        }
+        manager
+            .merge_scan(radio::Scan {
+                classic: Ok(vec![]),
+                ble: Ok(vec![]),
+            })
+            .unwrap();
+        assert!(manager.scan_warning().is_none());
+        assert!(manager.snapshot.error.is_none());
+    }
+
+    #[test]
+    fn failed_scan_preserves_both_causes() {
+        let mut hub = DeviceManager::new(false).unwrap();
+        let error = hub
+            .merge_scan(radio::Scan {
+                classic: Err(io::ErrorKind::NetworkDown.into()),
+                ble: Err(io::ErrorKind::PermissionDenied.into()),
+            })
+            .unwrap_err();
+        let message = error.message();
+        let TransportError::Scan { classic, ble } = error else {
+            panic!("lost a scan error")
+        };
+        assert!(matches!(*classic, TransportError::AdapterOff(_)));
+        assert!(matches!(*ble, TransportError::PermissionDenied(_)));
+        assert!(message.contains("Bluetooth Classic") && message.contains("BLE"));
+        assert!(!hub.snapshot.bluetooth);
+    }
+
+    #[test]
+    fn missing_device_is_reported_even_before_opening_a_channel() {
+        let mut hub = DeviceManager::new(false).unwrap();
+        let id = DeviceId("missing".into());
+        let error = hub.apply(Action::Connect(id.clone())).unwrap_err();
+        assert!(matches!(error, TransportError::DeviceNotFound(_)));
+        assert_eq!(hub.snapshot.error, Some(error.message()));
+        assert!(
+            matches!(&hub.snapshot.activity[0].event, Event::ConnectionStep { id: target, .. } if *target == id)
+        );
+        assert!(!hub.snapshot.scanning);
+    }
+
+    #[test]
+    fn connecting_is_device_specific_and_failure_restores_previous_state() {
+        let mut hub = DeviceManager::new(true).unwrap();
+        let id = DeviceId("unsupported".into());
+        hub.register(id.clone(), Model::BatteryService);
+        let started = std::cell::Cell::new(false);
+        let result = hub.apply_with_progress(Action::Connect(id.clone()), |s| {
+            assert!(!s.scanning);
+            assert!(
+                s.devices
+                    .iter()
+                    .filter(|d| d.id != id)
+                    .all(|d| d.connection == Connection::Connected)
+            );
+            if s.devices
+                .iter()
+                .any(|d| d.id == id && d.connection == Connection::Connecting)
+            {
+                started.set(true);
+            }
+        });
+        assert!(started.get());
+        assert!(matches!(result, Err(TransportError::Unsupported(_))));
+        assert_eq!(hub.device(&id).unwrap().connection, Connection::Nearby);
+        assert!(!hub.sessions.contains_key(&id));
+        assert!(
+            matches!(&hub.snapshot.activity[0].event, Event::ConnectionStep { id: device, label } if *device == id && label.contains("Не удалось"))
+        );
     }
 
     #[test]

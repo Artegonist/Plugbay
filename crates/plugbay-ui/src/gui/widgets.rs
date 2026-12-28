@@ -193,6 +193,7 @@ pub(super) fn anc(p: Palette, d: &DeviceState, short: bool) -> View {
 }
 pub(super) fn badge(p: Palette, d: &DeviceState) -> View {
     let (ink, label) = match d.connection {
+        Connection::Connecting => (p.nearby, "Подключение…"),
         Connection::Connected => (p.online, "Подключены"),
         Connection::Nearby => (p.nearby, "Рядом"),
         Connection::Disconnected => (p.muted, "Отключены"),

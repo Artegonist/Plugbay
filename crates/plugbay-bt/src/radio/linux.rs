@@ -7,18 +7,80 @@ use plugbay_protocols::{huawei_freebuds, nothing_cmf_buds};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const PLATFORM: &str = "Linux · BlueZ";
 
+fn dbus_kind(name: &str) -> ErrorKind {
+    match name {
+        "org.freedesktop.DBus.Error.AccessDenied"
+        | "org.bluez.Error.NotAuthorized"
+        | "org.bluez.Error.NotPermitted" => ErrorKind::PermissionDenied,
+        "org.freedesktop.DBus.Error.NoReply"
+        | "org.freedesktop.DBus.Error.Timeout"
+        | "org.bluez.Error.AuthenticationTimeout" => ErrorKind::TimedOut,
+        "org.freedesktop.DBus.Error.UnknownObject" | "org.bluez.Error.DoesNotExist" => {
+            ErrorKind::NotFound
+        }
+        "org.bluez.Error.AuthenticationRejected"
+        | "org.bluez.Error.AuthenticationFailed"
+        | "org.bluez.Error.Rejected" => ErrorKind::ConnectionRefused,
+        "org.bluez.Error.NotReady" => ErrorKind::NetworkDown,
+        "org.bluez.Error.NotConnected" => ErrorKind::NotConnected,
+        _ => ErrorKind::Other,
+    }
+}
+
+// btleplug wraps the Linux BLE backend in Error::Other, including D-Bus errors.
+pub(super) fn ble_error_kind(source: &(dyn std::error::Error + 'static)) -> ErrorKind {
+    use bluez_async::BluetoothError::*;
+    match source.downcast_ref::<bluez_async::BluetoothError>() {
+        Some(NoBluetoothAdapters) => ErrorKind::AddrNotAvailable,
+        Some(DbusError(e)) => dbus_kind(e.name().unwrap_or_default()),
+        Some(ServiceDiscoveryTimedOut) => ErrorKind::TimedOut,
+        Some(UuidNotFound { .. } | UuidParseError(_) | FlagParseError(_)) => ErrorKind::InvalidData,
+        _ => ErrorKind::Other,
+    }
+}
+
+fn bluez_error(error: bluer::Error) -> io::Error {
+    use bluer::{ErrorKind::*, InternalErrorKind};
+    let kind = match &error.kind {
+        NotAuthorized | NotPermitted => ErrorKind::PermissionDenied,
+        AuthenticationRejected | AuthenticationFailed | AuthenticationCanceled => {
+            ErrorKind::ConnectionRefused
+        }
+        AuthenticationTimeout => ErrorKind::TimedOut,
+        NotReady => ErrorKind::NetworkDown,
+        DoesNotExist | NotFound => ErrorKind::NotFound,
+        InvalidLength | InvalidOffset | ServicesUnresolved => ErrorKind::InvalidData,
+        NotSupported => ErrorKind::Unsupported,
+        Internal(InternalErrorKind::Io(kind)) => *kind,
+        Internal(InternalErrorKind::DBus(name)) => dbus_kind(name),
+        _ => ErrorKind::Other,
+    };
+    io::Error::new(kind, error)
+}
+
+async fn powered_adapter(session: &Session) -> Result<bluer::Adapter> {
+    let adapter = session.default_adapter().await.map_err(|error| {
+        if error.kind == bluer::ErrorKind::NotFound {
+            io::Error::new(ErrorKind::AddrNotAvailable, error)
+        } else {
+            bluez_error(error)
+        }
+    })?;
+    if !adapter.is_powered().await.map_err(bluez_error)? {
+        return Err(ErrorKind::NetworkDown.into());
+    }
+    Ok(adapter)
+}
+
 pub(super) fn scan() -> Result<Found> {
     wait(8, async {
-        let session = Session::new().await.map_err(failed)?;
-        let adapter = session.default_adapter().await.map_err(failed)?;
-        if !adapter.is_powered().await.map_err(failed)? {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
+        let session = Session::new().await.map_err(bluez_error)?;
+        let adapter = powered_adapter(&session).await?;
         let mut found = vec![];
-        for address in adapter.device_addresses().await.map_err(failed)? {
-            let d = adapter.device(address).map_err(failed)?;
-            if d.is_paired().await.unwrap_or(false)
-                && let Ok(Some(name)) = d.name().await
+        for address in adapter.device_addresses().await.map_err(bluez_error)? {
+            let d = adapter.device(address).map_err(bluez_error)?;
+            if d.is_paired().await.map_err(bluez_error)?
+                && let Some(name) = d.name().await.map_err(bluez_error)?
                 && let Some(m) = model(&name)
                 && m != Model::CmfWatch2Pro
             {
@@ -34,8 +96,12 @@ struct Serial {
     frames: Frames,
 }
 pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
-    let addr = id.0.parse().map_err(failed)?;
+    let addr =
+        id.0.parse()
+            .map_err(|e| io::Error::new(ErrorKind::NotFound, e))?;
     let (stream, profile) = wait(15, async {
+        let session = Session::new().await.map_err(bluez_error)?;
+        let adapter = powered_adapter(&session).await?;
         if m == Model::HuaweiFreeBuds5i {
             return Ok((
                 Stream::connect(SocketAddr {
@@ -46,13 +112,7 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
                 None,
             ));
         }
-        let session = Session::new().await.map_err(failed)?;
-        let d = session
-            .default_adapter()
-            .await
-            .map_err(failed)?
-            .device(addr)
-            .map_err(failed)?;
+        let d = adapter.device(addr).map_err(bluez_error)?;
         let uuid = Uuid::from_u128(nothing_cmf_buds::SERVICE);
         // BlueZ resolves the remote SDP channel and calls NewConnection before ConnectProfile returns.
         let mut profile = session
@@ -63,13 +123,13 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
                 ..Default::default()
             })
             .await
-            .map_err(failed)?;
+            .map_err(bluez_error)?;
         let (_, socket) = tokio::try_join!(
-            async { d.connect_profile(&uuid).await.map_err(failed) },
+            async { d.connect_profile(&uuid).await.map_err(bluez_error) },
             async {
                 while let Some(request) = profile.next().await {
                     if request.device() == addr {
-                        return request.accept().map_err(failed);
+                        return request.accept().map_err(bluez_error);
                     }
                 }
                 Err(io::ErrorKind::NotConnected.into())
@@ -98,5 +158,36 @@ impl Transport for Serial {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TransportError;
+
+    #[test]
+    fn bluez_distinguishes_refusal_from_permissions_and_recovers_wrapped_ble_errors() {
+        let failure = |kind| {
+            TransportError::from(bluez_error(bluer::Error {
+                kind,
+                message: String::new(),
+            }))
+        };
+        assert!(matches!(
+            failure(bluer::ErrorKind::NotAuthorized),
+            TransportError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            failure(bluer::ErrorKind::AuthenticationRejected),
+            TransportError::DeviceRejected(_)
+        ));
+        let timeout = btleplug::Error::Other(Box::new(
+            bluez_async::BluetoothError::ServiceDiscoveryTimedOut,
+        ));
+        assert!(matches!(
+            TransportError::from(ble_error(timeout)),
+            TransportError::Timeout(_)
+        ));
     }
 }

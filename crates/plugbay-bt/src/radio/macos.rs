@@ -5,7 +5,8 @@ use objc2::{
 };
 use objc2_foundation::{NSDate, NSObject, NSObjectProtocol, NSRunLoop, NSString};
 use objc2_io_bluetooth::{
-    IOBluetoothDevice as Device, IOBluetoothRFCOMMChannel as Channel, IOBluetoothSDPUUID,
+    BluetoothHCIPowerState, IOBluetoothDevice as Device, IOBluetoothHostController,
+    IOBluetoothRFCOMMChannel as Channel, IOBluetoothSDPUUID,
 };
 use plugbay_protocols::{huawei_freebuds, nothing_cmf_buds};
 use std::{
@@ -14,6 +15,37 @@ use std::{
     time::Instant,
 };
 pub const PLATFORM: &str = "macOS · IOBluetooth";
+
+fn powered_adapter() -> Result<()> {
+    // SAFETY: both getters operate synchronously on the retained controller.
+    unsafe {
+        let controller =
+            IOBluetoothHostController::defaultController().ok_or(ErrorKind::AddrNotAvailable)?;
+        if controller.powerState() == BluetoothHCIPowerState::OFF {
+            return Err(ErrorKind::NetworkDown.into());
+        }
+    }
+    Ok(())
+}
+
+fn check_status(operation: &str, status: i32) -> Result<()> {
+    // IOReturn.h, IOBluetoothTypes.h and Bluetooth.h. These are not POSIX errno.
+    let kind = match status as u32 {
+        0 => return Ok(()),
+        0xe000_02c1 | 0xe000_02e2 => ErrorKind::PermissionDenied,
+        0xe000_02e3 => ErrorKind::NetworkDown,
+        0xe002_0003 => ErrorKind::AddrNotAvailable,
+        0xe000_02c0 | 0xe000_02f0 => ErrorKind::NotFound,
+        0xe000_02cd | 0xe000_02d7 | 0x02 => ErrorKind::NotConnected,
+        0xe000_02d6 | 0xe000_02ed | 0x04 | 0x08 | 0x10 | 0x22 => ErrorKind::TimedOut,
+        0x05 | 0x0d..=0x0f => ErrorKind::ConnectionRefused,
+        _ => ErrorKind::Other,
+    };
+    Err(io::Error::new(
+        kind,
+        format!("IOBluetooth {operation}: {status:#010x}"),
+    ))
+}
 
 fn pump_run_loop() {
     autoreleasepool(|_| {
@@ -26,9 +58,7 @@ fn cmf_port(device: &Device) -> Result<u8> {
     // services timestamp to advance, so no callback can outlive a timed-out query.
     unsafe {
         let previous = device.getLastServicesUpdate();
-        if device.performSDPQuery(None) != 0 {
-            return Err(failed(()));
-        }
+        check_status("performSDPQuery", device.performSDPQuery(None))?;
         let start = Instant::now();
         while device.getLastServicesUpdate() == previous {
             if start.elapsed() >= Duration::from_secs(10) {
@@ -38,13 +68,17 @@ fn cmf_port(device: &Device) -> Result<u8> {
         }
         let bytes = nothing_cmf_buds::SERVICE.to_be_bytes();
         let uuid = IOBluetoothSDPUUID::uuidWithBytes_length(bytes.as_ptr().cast(), 16)
-            .ok_or_else(|| failed(()))?;
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "SDP: неверный UUID"))?;
         let record = device
             .getServiceRecordForUUID(Some(&uuid))
-            .ok_or(io::ErrorKind::NotFound)?;
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "SDP: сервис CMF не найден"))?;
         let mut port = 0;
-        if record.getRFCOMMChannelID(&mut port) != 0 || !(1..=30).contains(&port) {
-            return Err(failed(()));
+        check_status("getRFCOMMChannelID", record.getRFCOMMChannelID(&mut port))?;
+        if !(1..=30).contains(&port) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "SDP: неверный канал RFCOMM",
+            ));
         }
         Ok(port)
     }
@@ -52,6 +86,7 @@ fn cmf_port(device: &Device) -> Result<u8> {
 
 pub(super) fn scan() -> Result<Found> {
     autoreleasepool(|_| {
+        powered_adapter()?;
         let mut found = vec![];
         // SAFETY: pairedDevices returns an NSArray; check the class before using each entry.
         unsafe {
@@ -102,6 +137,7 @@ struct Serial {
 }
 pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
     autoreleasepool(|_| {
+        powered_adapter()?;
         let (tx, rx) = sync_channel(64);
         let delegate = Delegate::alloc().set_ivars(tx);
         // SAFETY: init is called once, temporary pointers reference live values for each synchronous
@@ -109,23 +145,23 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
         unsafe {
             let delegate: Retained<Delegate> = msg_send![super(delegate), init];
             let device = Device::deviceWithAddressString(Some(&NSString::from_str(&id.0)))
-                .ok_or_else(|| failed(()))?;
+                .ok_or(ErrorKind::NotFound)?;
             let port = if m == Model::CmfBuds2Pro {
                 cmf_port(&device)?
             } else {
                 huawei_freebuds::CHANNEL
             };
             let mut channel = None;
-            if device.openRFCOMMChannelSync_withChannelID_delegate(
+            let status = device.openRFCOMMChannelSync_withChannelID_delegate(
                 Some(&mut channel),
                 port,
                 Some(&delegate),
-            ) != 0
-            {
-                return Err(failed(()));
-            }
+            );
+            check_status("openRFCOMMChannelSync", status)?;
             Ok(Box::new(Serial {
-                channel: channel.ok_or_else(|| failed(()))?,
+                channel: channel.ok_or_else(|| {
+                    io::Error::new(ErrorKind::NotConnected, "IOBluetooth: RFCOMM не открыт")
+                })?,
                 _delegate: delegate,
                 rx,
                 frames: Frames::new(m),
@@ -136,12 +172,11 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
 impl Transport for Serial {
     fn write(&mut self, frame: &[u8]) -> Result<()> {
         let mut data = frame.to_vec();
-        let len = u16::try_from(data.len()).map_err(failed)?;
+        let len =
+            u16::try_from(data.len()).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
         // SAFETY: writeSync finishes using the owned bytes before returning.
-        if unsafe { self.channel.writeSync_length(data.as_mut_ptr().cast(), len) } != 0 {
-            return Err(failed(()));
-        }
-        Ok(())
+        let status = unsafe { self.channel.writeSync_length(data.as_mut_ptr().cast(), len) };
+        check_status("writeSync", status)
     }
     fn read(&mut self) -> Result<Vec<u8>> {
         let start = Instant::now();
@@ -158,7 +193,10 @@ impl Transport for Serial {
             }
             // SAFETY: the retained channel is confined to this worker.
             if !unsafe { self.channel.isOpen() } {
-                return Err(failed(()));
+                return Err(io::Error::new(
+                    ErrorKind::NotConnected,
+                    "IOBluetooth: RFCOMM закрыт",
+                ));
             }
             pump_run_loop();
         }
@@ -171,5 +209,31 @@ impl Drop for Serial {
             self.channel.setDelegate(None);
             self.channel.closeChannel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TransportError;
+
+    #[test]
+    fn io_bluetooth_keeps_operation_and_status_and_distinguishes_refusal() {
+        let failure = |status| {
+            TransportError::from(check_status("openRFCOMMChannelSync", status as i32).unwrap_err())
+        };
+        let denied = failure(0xe000_02e2_u32);
+        assert!(matches!(denied, TransportError::PermissionDenied(_)));
+        assert!(
+            denied
+                .to_string()
+                .contains("openRFCOMMChannelSync: 0xe00002e2")
+        );
+        assert!(matches!(failure(0x0e), TransportError::DeviceRejected(_)));
+        assert!(matches!(failure(0xe000_02d6), TransportError::Timeout(_)));
+        assert!(matches!(
+            failure(0xe000_02e3),
+            TransportError::AdapterOff(_)
+        ));
     }
 }

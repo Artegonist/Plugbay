@@ -19,6 +19,7 @@ pub enum NoiseControlMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Connection {
+    Connecting,
     Connected,
     Nearby,
     Disconnected,
@@ -63,6 +64,10 @@ pub enum ActivityEvent {
     Connection {
         id: DeviceId,
         state: Connection,
+    },
+    ConnectionStep {
+        id: DeviceId,
+        label: String,
     },
     NoiseControl {
         id: DeviceId,

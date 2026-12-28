@@ -64,7 +64,15 @@ fn stats(p: Palette, d: &DeviceState, compact: bool) -> View {
     values.into()
 }
 fn connect(p: Palette, d: &DeviceState) -> View {
-    if connected(d) {
+    if d.connection == Connection::Connecting {
+        chip(
+            bold("Подключение…", 13, p.nearby),
+            fade(p.nearby, 0.12),
+            18.,
+        )
+        .padding([8, 14])
+        .into()
+    } else if connected(d) {
         pill(
             p,
             icon!("power"),
@@ -105,6 +113,7 @@ fn item(
 }
 fn connection(d: &DeviceState) -> &'static str {
     match d.connection {
+        Connection::Connecting => "Подключение…",
         Connection::Connected => "Подключены",
         Connection::Disconnected => "Отключены",
         Connection::Nearby => "Рядом",
@@ -734,7 +743,7 @@ impl App {
         if self.demo {
             page=page.push(panel(p,column![bold("Доступны три виртуальных устройства",17,p.text),txt("Чтобы найти физическое устройство, переключитесь на Bluetooth и запустите поиск.",14,p.secondary),pill(p,icon!("bt"),"Перейти к Bluetooth",false,Message::Demo)].spacing(14)))
         } else if self.state.scanning {
-            return page.push(self.empty(p)).into();
+            page = page.push(txt("Поиск устройств…", 14, p.secondary));
         } else {
             page=page.push(panel(p,column![bold("Поиск поблизости",17,p.text),txt("Сначала выполните сопряжение наушников в системе. Подключение часов запускает сопряжение и синхронизацию времени.",14,p.secondary),pill(p,icon!("search"),"Начать поиск",true,Message::Do(Action::Scan))].spacing(14)))
         }
@@ -759,15 +768,19 @@ impl App {
                 ActivityEvent::Connection { id, state } => (
                     Some(id),
                     1,
-                    if *state == Connection::Connected {
-                        "Устройство подключено"
-                    } else {
-                        "Соединение закрыто"
+                    match state {
+                        Connection::Connected => "Устройство подключено",
+                        Connection::Connecting => "Подключение…",
+                        Connection::Nearby => "Устройство рядом",
+                        Connection::Disconnected => "Соединение закрыто",
                     }
                     .into(),
                     icon!("arrow"),
                     p.accent,
                 ),
+                ActivityEvent::ConnectionStep { id, label } => {
+                    (Some(id), 1, label.clone(), icon!("bt"), p.blue)
+                }
                 ActivityEvent::Battery { id, battery } => (
                     Some(id),
                     2,
