@@ -80,6 +80,7 @@ enum Message {
     Changed(u64),
     Width(f32),
     Search(String),
+    ResetFilters,
     Find,
     Back,
 }
@@ -354,6 +355,13 @@ impl App {
                 self.filter = 0;
                 self.page = Page::Devices
             }
+            Message::ResetFilters => {
+                self.query.clear();
+                self.filter = 0;
+                self.page = Page::Devices;
+                self.visuals.stop();
+                return iced::widget::operation::focus("search");
+            }
             Message::Find => {
                 self.navigate(Page::Devices);
                 return iced::widget::operation::focus("search");
@@ -499,6 +507,24 @@ impl App {
         }
         let p = self.theme.palette();
         let mut body = column![].spacing(16).padding(24).width(Fill);
+        if self.demo {
+            body = body.push(
+                panel(
+                    p,
+                    row![
+                        glyph(icon!("info"), 16., p.accent),
+                        txt(
+                            "Эмулятор · показания и ответы синтетические",
+                            12,
+                            p.secondary
+                        )
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                )
+                .padding([9, 12]),
+            );
+        }
         if let Some(error) = self.notice.as_ref().or(self.state.error.as_ref()) {
             body = body.push(
                 chip(txt(error, 14, p.low), fade(p.low, 0.09), 12.)

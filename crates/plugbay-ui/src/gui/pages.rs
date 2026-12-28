@@ -423,11 +423,20 @@ impl App {
             })
             .peekable();
         let results = if devices.peek().is_none() {
-            container(txt(
-                "Нет совпадений. Измените запрос или фильтр.",
-                14,
-                p.muted,
-            ))
+            container(
+                column![
+                    glyph(icon!("search"), 32., p.muted),
+                    bold("Ничего не найдено", 16, p.text),
+                    txt(
+                        "Попробуйте изменить запрос или сбросить поиск и фильтр.",
+                        13,
+                        p.muted
+                    ),
+                    control(p, "Сбросить поиск и фильтр", false, Message::ResetFilters)
+                ]
+                .spacing(12)
+                .align_x(Center),
+            )
             .center_x(Fill)
             .center_y(180)
             .into()

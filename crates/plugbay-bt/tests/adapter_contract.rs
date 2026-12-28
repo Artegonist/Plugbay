@@ -4,7 +4,10 @@ use plugbay_bt::{
     adapter::{RadioAdapter, Scan},
 };
 use plugbay_core::{Command, Connection, DeviceId, DeviceModel, Equalizer, NoiseControlMode};
-use std::io;
+use std::{
+    io,
+    sync::{Arc, Condvar, Mutex},
+};
 
 fn id() -> DeviceId {
     DeviceId("adapter:1".into())
@@ -127,4 +130,67 @@ fn all_profiles_survive_a_round_trip_without_cross_talk() {
             );
         }
     }
+}
+
+struct BlockingScan(Arc<(Mutex<(bool, bool)>, Condvar)>);
+impl RadioAdapter for BlockingScan {
+    fn scan(&mut self) -> Scan {
+        let (state, ready) = &*self.0;
+        let mut state = state.lock().unwrap();
+        state.0 = true;
+        ready.notify_all();
+        while !state.1 {
+            state = ready.wait(state).unwrap();
+        }
+        Scan {
+            classic: Ok(vec![]),
+            ble: Ok(vec![]),
+        }
+    }
+
+    fn open(&mut self, _: &DeviceId, _: DeviceModel) -> io::Result<Box<dyn Transport>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[test]
+fn command_queue_rejects_overflow_and_accepts_work_after_drain() {
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let worker = Controller::spawn_with({
+        let gate = gate.clone();
+        move || BlockingScan(gate)
+    });
+
+    let running = worker.send(Action::Scan).unwrap();
+    {
+        let (state, ready) = &*gate;
+        let mut state = state.lock().unwrap();
+        while !state.0 {
+            state = ready.wait(state).unwrap();
+        }
+    }
+
+    let queued: Vec<_> = (0..16)
+        .map(|_| worker.send(Action::Scan).unwrap())
+        .collect();
+    assert_eq!(
+        worker.send(Action::Scan).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    {
+        let (state, ready) = &*gate;
+        state.lock().unwrap().1 = true;
+        ready.notify_all();
+    }
+    running.blocking_recv().unwrap().unwrap();
+    for completion in queued {
+        completion.blocking_recv().unwrap().unwrap();
+    }
+    worker
+        .send(Action::Scan)
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
 }
