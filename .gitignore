@@ -1,5 +1,6 @@
 /target/
 /dist/
+__pycache__/
 
 # Blender projects, backups, renders and diagnostic captures
 *.blend*

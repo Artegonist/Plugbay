@@ -30,12 +30,13 @@ fn audio() -> DeviceCapabilities {
     }
 }
 
-pub fn eq_code(preset: Equalizer) -> u8 {
-    match preset {
+pub fn eq_code(preset: Equalizer) -> Result<u8> {
+    Ok(match preset {
         Equalizer::Default => 0,
         Equalizer::Bass => 1,
         Equalizer::Treble => 2,
-    }
+        _ => return Err(unsupported()),
+    })
 }
 pub fn eq(code: u8) -> Result<Equalizer> {
     [Equalizer::Default, Equalizer::Bass, Equalizer::Treble]
@@ -80,7 +81,7 @@ impl DeviceDriver for FreeBuds {
                 )],
             )?)?;
         } else if let Command::Eq(preset) = op {
-            link.write(&h::frame(h::SET_EQ, &[(1, &[eq_code(preset) + 1])])?)?;
+            link.write(&h::frame(h::SET_EQ, &[(1, &[eq_code(preset)? + 1])])?)?;
         }
         let tags: Vec<_> = fields.iter().map(|&tag| (tag, &[][..])).collect();
         link.write(&h::frame(cmd, &tags)?)?;
@@ -111,20 +112,29 @@ impl DeviceDriver for FreeBuds {
 }
 
 #[derive(Default)]
-pub struct B172 {
+pub struct Buds {
     seq: u8,
+    tuning: c::Tuning,
 }
-impl B172 {
+pub type B172 = Buds;
+impl Buds {
+    pub fn nothing() -> Self {
+        Self {
+            tuning: c::Tuning::Nothing,
+            ..Default::default()
+        }
+    }
     fn send(&mut self, link: &mut dyn Transport, cmd: u16, data: &[u8]) -> Result<()> {
         self.seq = self.seq.wrapping_add(1).max(1);
         link.write(&c::Profile::Modbus.frame(cmd, self.seq, data)?)
     }
 }
-impl DeviceDriver for B172 {
+impl DeviceDriver for Buds {
     fn capabilities(&self) -> DeviceCapabilities {
         audio()
     }
     fn execute(&mut self, link: &mut dyn Transport, op: Command) -> Result<Report> {
+        let (read_eq, set_eq) = self.tuning.commands();
         let cmd = match op {
             Command::Battery => c::BATTERY,
             Command::ReadAnc => c::ANC,
@@ -132,10 +142,10 @@ impl DeviceDriver for B172 {
                 self.send(link, c::SET, &[1, cmf_mode(mode), 0])?;
                 c::ANC
             }
-            Command::ReadEq => c::EQ,
+            Command::ReadEq => read_eq,
             Command::Eq(preset) => {
-                self.send(link, c::SET_EQ, &[eq_code(preset), 0])?;
-                c::EQ
+                self.send(link, set_eq, &[self.tuning.encode(preset)?, 0])?;
+                read_eq
             }
             _ => return Err(unsupported()),
         };
@@ -149,7 +159,9 @@ impl DeviceDriver for B172 {
             return match cmd {
                 c::BATTERY => Ok(Report::Battery(c::battery(data)?)),
                 c::ANC => Ok(Report::Anc(c::mode(data)?)),
-                _ => Ok(Report::Eq(eq(*data.first().ok_or_else(invalid)?)?)),
+                _ => Ok(Report::Eq(
+                    self.tuning.decode(*data.first().ok_or_else(invalid)?)?,
+                )),
             };
         }
         Err(invalid())
@@ -231,5 +243,59 @@ impl DeviceDriver for Watch {
             }
             _ => Err(unsupported()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hex_literal::hex;
+    use std::collections::VecDeque;
+
+    // Fixed vectors: don't let a shared encoder mask incorrect product opcodes.
+    #[derive(Default)]
+    struct Script {
+        replies: VecDeque<Vec<u8>>,
+        writes: Vec<Vec<u8>>,
+    }
+    impl Transport for Script {
+        fn write(&mut self, frame: &[u8]) -> Result<()> {
+            self.writes.push(frame.to_vec());
+            Ok(())
+        }
+        fn read(&mut self) -> Result<Vec<u8>> {
+            self.replies.pop_front().ok_or_else(invalid)
+        }
+    }
+    #[test]
+    fn different_tuning_tables_and_stale_response() {
+        let mut peer = Script::default();
+        let mut cmf = Buds::default();
+        assert!(
+            cmf.execute(&mut peer, Command::Eq(Equalizer::Bass))
+                .is_err()
+        );
+        assert!(peer.writes.is_empty());
+        peer.replies.extend([
+            hex!("556001504002000103007cad").to_vec(), // previous request
+            hex!("556001504002000201008dcd").to_vec(),
+        ]);
+        assert_eq!(
+            cmf.execute(&mut peer, Command::Eq(Equalizer::Rock))
+                .unwrap(),
+            Report::Eq(Equalizer::Rock)
+        );
+        assert_eq!(peer.writes[0], hex!("5560011df00200010100faf9"));
+        assert_eq!(peer.writes[1], hex!("55600150c00000029912"));
+        let mut ear = Buds::nothing();
+        peer.replies
+            .push_back(hex!("5560011f4002000203003269").to_vec());
+        assert_eq!(
+            ear.execute(&mut peer, Command::Eq(Equalizer::Bass))
+                .unwrap(),
+            Report::Eq(Equalizer::Bass)
+        );
+        assert_eq!(peer.writes[2], hex!("55600110f002000103002759"));
+        assert_eq!(peer.writes[3], hex!("5560011fc0000002ccdc"));
     }
 }

@@ -35,7 +35,12 @@ enum Command {
         json: bool,
     },
     /// Изменить режим шумоподавления в текущем процессе
-    Anc { mode: Mode },
+    Anc {
+        mode: Mode,
+        /// ID устройства из status --json
+        #[arg(long, default_value = "mock-freebuds")]
+        device: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -110,8 +115,8 @@ fn run(args: Args) -> Result<(), String> {
             "{}",
             serde_json::to_string(&status(&mock)).map_err(|e| e.to_string())?
         ),
-        Some(Command::Anc { mode }) => {
-            let id = mock.snapshot.devices[0].id.clone();
+        Some(Command::Anc { mode, device }) => {
+            let id = plugbay_core::DeviceId(device);
             mock.apply(Action::Request(id, plugbay_core::Command::Anc(mode.into())))
                 .map_err(|e| e.to_string())?;
             println!(

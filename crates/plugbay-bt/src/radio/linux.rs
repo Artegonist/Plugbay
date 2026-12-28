@@ -3,7 +3,7 @@ use bluer::{
     Session,
     rfcomm::{Profile, ProfileHandle, Role, SocketAddr, Stream},
 };
-use plugbay_protocols::{huawei_freebuds, nothing_cmf_buds};
+use plugbay_protocols::huawei_freebuds;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const PLATFORM: &str = "Linux · BlueZ";
 
@@ -113,7 +113,7 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
             ));
         }
         let d = adapter.device(addr).map_err(bluez_error)?;
-        let uuid = Uuid::from_u128(nothing_cmf_buds::SERVICE);
+        let uuid = Uuid::from_u128(crate::adapter::serial_service(m)?);
         // BlueZ resolves the remote SDP channel and calls NewConnection before ConnectProfile returns.
         let mut profile = session
             .register_profile(Profile {

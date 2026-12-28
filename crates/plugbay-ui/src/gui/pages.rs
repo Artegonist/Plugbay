@@ -1,767 +1,622 @@
 use super::*;
 use iced::widget::column;
-fn title(p: Palette, name: &str, right: impl Into<View>) -> View {
-    row![bold(name, 24, p.text), space().width(Fill), right.into()]
+
+fn cells(d: &DeviceState) -> Vec<(&'static str, Option<u8>)> {
+    let b = &d.battery;
+    match d.model {
+        Model::CmfWatch2Pro | Model::SonyXm5 => vec![("Заряд", b.device)],
+        _ => vec![("Левый", b.left), ("Правый", b.right), ("Кейс", b.case)],
+    }
+}
+fn section(p: Palette, name: &str, right: impl Into<View>) -> View {
+    row![bold(name, 15, p.text), space().width(Fill), right.into()]
         .align_y(Center)
         .into()
 }
-fn section(p: Palette, name: &str, page: Page) -> View {
-    row![
-        bold(name, 17, p.text),
-        space().width(Fill),
-        flat(
-            p,
-            row![
-                txt("Все", 13, p.accent),
-                glyph(icon!("chevron"), 14., p.accent)
-            ]
-            .align_y(Center)
-            .spacing(4),
-            Message::Go(page)
-        )
-    ]
-    .align_y(Center)
-    .into()
-}
-fn kind(d: &DeviceState) -> &'static [u8] {
-    if watch(d) {
-        icon!("watch")
-    } else {
-        icon!("buds")
+fn line(p: Palette, label: &str, detail: &str, action: impl Into<View>) -> View {
+    let mut caption = column![txt(label, 14, p.text)].spacing(4).width(Fill);
+    if !detail.is_empty() {
+        caption = caption.push(txt(detail, 12, p.muted));
     }
-}
-fn tint(p: Palette, d: &DeviceState) -> Color {
-    match d.model {
-        Model::CmfWatch2Pro => p.nearby,
-        Model::CmfBuds2Pro => p.iris,
-        _ => p.accent,
-    }
-}
-fn cells(d: &DeviceState) -> Vec<(&'static str, Option<u8>)> {
-    let b = &d.battery;
-    if watch(d) {
-        vec![("Заряд", b.device)]
-    } else {
-        vec![("Левый", b.left), ("Правый", b.right), ("Кейс", b.case)]
-    }
-}
-fn stats(p: Palette, d: &DeviceState, compact: bool) -> View {
-    let mut values = row![].spacing(if compact { 10 } else { 20 });
-    for (label, value) in cells(d) {
-        let name = match (compact, label) {
-            (true, "Левый") => "L",
-            (true, "Правый") => "R",
-            _ => label,
-        };
-        values = values.push(battery(
-            p,
-            name,
-            value,
-            if compact && !watch(d) { 9 } else { 16 },
-            compact,
-        ))
-    }
-    values.into()
-}
-fn connect(p: Palette, d: &DeviceState) -> View {
-    if d.connection == Connection::Connecting {
-        chip(
-            bold("Подключение…", 13, p.nearby),
-            fade(p.nearby, 0.12),
-            18.,
-        )
-        .padding([8, 14])
-        .into()
-    } else if connected(d) {
-        pill(
-            p,
-            icon!("power"),
-            "Отключить",
-            false,
-            Message::Do(Action::Disconnect(d.id.clone())),
-        )
-    } else {
-        pill(
-            p,
-            icon!("bt"),
-            "Подключить",
-            true,
-            Message::Do(Action::Connect(d.id.clone())),
-        )
-    }
-}
-fn item(
-    p: Palette,
-    icon: &'static [u8],
-    color: Color,
-    label: &str,
-    sub: &str,
-    msg: Message,
-) -> View {
-    let child = row![
-        tile(icon, color),
-        column![bold(label, 14, p.text), txt(sub, 12, p.secondary)].spacing(4),
-        space().width(Fill),
-        glyph(icon!("chevron"), 16., p.muted)
-    ]
-    .spacing(12)
-    .align_y(Center);
-    press(p, child, Color::TRANSPARENT, msg)
-        .padding([10, 4])
-        .width(Fill)
+    row![caption, action.into()]
+        .align_y(Center)
+        .spacing(12)
         .into()
 }
-fn connection(d: &DeviceState) -> &'static str {
-    match d.connection {
-        Connection::Connecting => "Подключение…",
-        Connection::Connected => "Подключены",
-        Connection::Disconnected => "Отключены",
-        Connection::Nearby => "Рядом",
+fn group(p: Palette, rows: Vec<View>) -> View {
+    let mut content = column![].spacing(12);
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            content = content.push(rule(p));
+        }
+        content = content.push(r);
     }
-}
-fn device_row(p: Palette, d: &DeviceState) -> View {
-    let line = row![
-        tile(kind(d), tint(p, d)),
-        column![bold(&d.name, 14, p.text), txt(connection(d), 12, p.muted)].spacing(5),
-        space().width(Fill),
-        glyph(icon!("battery"), 19., p.highlight),
-        digits(percent(d.battery.device), 13, p.text),
-        glyph(icon!("chevron"), 16., p.muted)
-    ]
-    .spacing(10)
-    .align_y(Center);
-    press(p, line, Color::TRANSPARENT, select(d))
-        .padding([9, 4])
-        .width(Fill)
-        .into()
+    panel(p, content).into()
 }
 impl App {
-    fn split(&self, a: impl Into<View>, b: impl Into<View>) -> View {
-        if self.narrow() {
-            column![a.into(), b.into()].spacing(16).into()
+    fn connect(&self, p: Palette, d: &DeviceState) -> View {
+        let busy = self.pending.blocks(&Action::Connect(d.id.clone()));
+        if d.connection == Connection::Connecting {
+            return control(p, "Подключение…", false, None);
+        }
+        let (title, action) = if connected(d) {
+            ("Отключить", Action::Disconnect(d.id.clone()))
         } else {
-            row![a.into(), b.into()].spacing(16).into()
+            ("Подключить", Action::Connect(d.id.clone()))
+        };
+        control(
+            p,
+            title,
+            !connected(d),
+            (!busy).then_some(Message::Do(action)),
+        )
+    }
+    fn card(&self, p: Palette, d: &DeviceState, add: bool) -> View {
+        let mut info = column![bold(&d.name, 14, p.text)].spacing(4).width(Fill);
+        if add || self.narrow() {
+            info = info.push(badge(p, d));
+        }
+        let mut content = row![container(self.visuals.art(d, 48., false)).width(64), info]
+            .spacing(12)
+            .align_y(Center);
+        if !add {
+            if !self.narrow() {
+                content = content.push(container(badge(p, d)).width(160));
+            }
+            content = content.push(
+                container(if connected(d) {
+                    charge(p, d.battery.device)
+                } else {
+                    txt("—", 13, p.muted)
+                })
+                .width(78),
+            );
+        }
+        content = content.push(glyph(icon!("chevron"), 16., p.muted));
+        let open = press(p, content, Color::TRANSPARENT, select(d))
+            .width(Fill)
+            .padding([6, 8]);
+        if add {
+            row![open, self.connect(p, d)]
+                .spacing(12)
+                .align_y(Center)
+                .into()
+        } else {
+            open.into()
         }
     }
+    fn device_list<'a>(
+        &self,
+        p: Palette,
+        items: impl Iterator<Item = &'a DeviceState>,
+        add: bool,
+    ) -> View {
+        let mut list = column![];
+        for (i, d) in items.enumerate() {
+            if i != 0 {
+                list = list.push(rule(p));
+            }
+            list = list.push(self.card(p, d, add));
+        }
+        panel(p, list).padding([3, 12]).into()
+    }
     fn empty(&self, p: Palette) -> View {
-        let (heading, sub) = if self.state.scanning {
+        let searching = self.state.scanning || self.pending.blocks(&Action::Scan);
+        let (heading, sub) = if searching {
             (
                 "Поиск устройств…",
-                "Проверяем Bluetooth и сопряжённые наушники",
+                "Проверяем сопряжённые наушники и часы поблизости.",
             )
         } else if self.demo {
-            ("Запуск эмулятора…", "Подготовка виртуальных устройств")
+            ("Запуск эмулятора…", "Готовим виртуальные устройства.")
         } else {
             (
                 "Подключите устройство",
-                "Сопрягите наушники в системе или включите часы рядом с компьютером",
+                "Сначала подключите наушники в настройках Bluetooth или положите часы рядом с компьютером.",
             )
         };
         let mut content = column![
-            tile(icon!("radar"), p.blue),
+            glyph(icon!("radar"), 52., p.accent),
             bold(heading, 22, p.text),
-            txt(sub, 14, p.secondary)
+            text(sub).size(14).color(p.secondary).align_x(Center)
         ]
-        .spacing(18)
-        .align_x(Center);
-        if !self.demo && !self.state.scanning {
-            content = content.push(pill(
-                p,
-                icon!("search"),
-                "Начать поиск",
-                true,
-                Message::Do(Action::Scan),
+        .spacing(16)
+        .align_x(Center)
+        .max_width(370);
+        if !searching && !self.demo {
+            content = content
+                .push(control(p, "Начать поиск", true, Message::Do(Action::Scan)))
+                .push(flat(
+                    p,
+                    txt("Попробовать эмулятор", 13, p.accent),
+                    Message::Demo,
+                ));
+        }
+        container(content).center_x(Fill).center_y(402).into()
+    }
+    fn levels(&self, p: Palette, d: &DeviceState) -> View {
+        let mut bar = row![].spacing(15);
+        for (label, value) in cells(d) {
+            bar = bar.push(
+                column![txt(label, 12, p.muted), charge(p, value)]
+                    .width(Fill)
+                    .spacing(6),
+            );
+        }
+        bar.into()
+    }
+    fn controls(&self, p: Palette, d: &DeviceState, detail: bool) -> View {
+        let title = if detail {
+            row![badge(p, d), space().width(Fill), self.connect(p, d)].align_y(Center)
+        } else {
+            row![badge(p, d)]
+        };
+        let mut content = column![
+            column![
+                bold(&d.name, if self.narrow() { 22 } else { 24 }, p.text),
+                title
+            ]
+            .spacing(8)
+        ]
+        .spacing(20)
+        .width(Fill);
+        if connected(d) {
+            content = content.push(self.levels(p, d));
+            if d.capabilities.anc {
+                let busy = self
+                    .pending
+                    .blocks(&Action::Request(d.id.clone(), Command::ReadAnc));
+                let choices = [
+                    ("Подавление", Noise::On),
+                    ("Прозрачность", Noise::Transparency),
+                    ("Выкл.", Noise::Off),
+                ];
+                content = content.push(
+                    column![
+                        bold("Управление шумом", 13, p.text),
+                        segments(
+                            p,
+                            choices
+                                .into_iter()
+                                .map(|(name, mode)| (
+                                    name,
+                                    Some(mode) == d.anc,
+                                    cmd(d, Command::Anc(mode))
+                                ))
+                                .collect(),
+                            busy
+                        )
+                    ]
+                    .spacing(8),
+                );
+            }
+            if d.capabilities.equalizer {
+                let busy = self
+                    .pending
+                    .blocks(&Action::Request(d.id.clone(), Command::ReadEq));
+                let modes: &[(&str, Equalizer)] = if d.model == Model::CmfBuds2Pro {
+                    &[
+                        ("Dirac", Equalizer::Dirac),
+                        ("Поп", Equalizer::Pop),
+                        ("Рок", Equalizer::Rock),
+                        ("Классика", Equalizer::Classical),
+                        ("Электроника", Equalizer::Electronic),
+                        ("Вокал", Equalizer::Vocals),
+                    ]
+                } else {
+                    &[
+                        (
+                            if d.model == Model::SonyXm5 {
+                                "Выкл."
+                            } else {
+                                "Стандарт"
+                            },
+                            Equalizer::Default,
+                        ),
+                        ("Басы", Equalizer::Bass),
+                        ("Высокие", Equalizer::Treble),
+                    ]
+                };
+                let mut presets = column![bold("Эквалайзер", 13, p.text)].spacing(8);
+                for group in modes.chunks(3) {
+                    presets = presets.push(segments(
+                        p,
+                        group
+                            .iter()
+                            .map(|&(s, n)| (s, Some(n) == d.eq, cmd(d, Command::Eq(n))))
+                            .collect(),
+                        busy,
+                    ));
+                }
+                content = content.push(presets);
+            }
+            if watch(d) {
+                content = content.push(
+                    column![bold("Цвет ремешка", 13, p.text), self.visuals.choices(p, d)]
+                        .spacing(8),
+                );
+                if detail {
+                    let sync = self
+                        .pending
+                        .blocks(&Action::Request(d.id.clone(), plugbay_bt::clock()));
+                    let notify = self
+                        .pending
+                        .blocks(&Action::Request(d.id.clone(), Command::Notify(0)));
+                    content = content.push(
+                        row![
+                            control(
+                                p,
+                                "Сверить время",
+                                false,
+                                (!sync).then(|| Message::Sync(d.id.clone()))
+                            ),
+                            control(
+                                p,
+                                "Тест уведомления",
+                                false,
+                                (!notify).then(|| Message::Notify(d.id.clone()))
+                            )
+                        ]
+                        .spacing(10),
+                    );
+                }
+            }
+        } else if !self.demo {
+            content = content.push(txt(
+                "Подключите устройство, чтобы получить заряд и настройки.",
+                14,
+                p.secondary,
             ));
         }
-        hero(p, content).center_x(Fill).center_y(350).into()
+        if !detail {
+            content = content.push(
+                row![
+                    self.connect(p, d),
+                    space().width(Fill),
+                    flat(
+                        p,
+                        row![
+                            txt("Подробнее", 13, p.accent),
+                            glyph(icon!("chevron"), 14., p.accent)
+                        ]
+                        .spacing(4)
+                        .align_y(Center),
+                        select(d)
+                    )
+                ]
+                .align_y(Center),
+            );
+        }
+        content.into()
+    }
+    fn showcase(&self, p: Palette, d: &DeviceState, detail: bool) -> View {
+        let size = if self.narrow() {
+            208.
+        } else if detail {
+            304.
+        } else {
+            302.
+        };
+        let mut left = column![self.visuals.art(d, size, detail)]
+            .align_x(Center)
+            .spacing(8);
+        if detail && !self.visuals.software {
+            let turned = self.visuals.angle.abs() > 0.1;
+            let mut actions = row![
+                glyph(icon!("turn"), 18., p.muted),
+                txt("Потяните для поворота", 12, p.muted)
+            ]
+            .align_y(Center)
+            .spacing(7);
+            if turned || self.visuals.enabled && connected(d) {
+                let enabled = !self.visuals.playing();
+                let msg = if turned {
+                    Message::ResetView(d.id.clone())
+                } else {
+                    Message::Replay(d.id.clone())
+                };
+                actions = actions.push(
+                    press(
+                        p,
+                        row![
+                            glyph(
+                                icon!("rotate"),
+                                14.,
+                                if enabled { p.accent } else { p.muted }
+                            ),
+                            txt(
+                                if turned {
+                                    "Сбросить"
+                                } else {
+                                    "Повторить"
+                                },
+                                12,
+                                if enabled { p.accent } else { p.muted }
+                            )
+                        ]
+                        .align_y(Center)
+                        .spacing(5),
+                        Color::TRANSPARENT,
+                        enabled.then_some(msg),
+                    )
+                    .padding([6, 8]),
+                );
+            }
+            left = left.push(container(actions).center_y(30));
+        }
+        let controls = self.controls(p, d, detail);
+        if self.narrow() {
+            column![left.width(Fill), controls].spacing(16).into()
+        } else {
+            row![
+                left.width(FillPortion(10)),
+                container(controls).width(FillPortion(11))
+            ]
+            .spacing(26)
+            .align_y(Center)
+            .into()
+        }
     }
     pub(super) fn overview(&self, p: Palette) -> View {
         let Some(d) = self.current() else {
             return self.empty(p);
         };
-        let heading = title(
-            p,
-            "Обзор",
-            pill(p, icon!("radar"), "Найти устройство", false, Message::Find),
-        );
-        let mut right = column![
-            row![bold(&d.name, 23, p.text), space().width(Fill), badge(p, d)].align_y(Center),
-            row![
-                glyph(icon!("sound"), 17., p.accent),
-                txt(transport(d), 13, p.secondary)
-            ]
-            .spacing(8)
-            .align_y(Center),
-            space().height(2),
-            stats(p, d, false)
-        ]
-        .spacing(14)
-        .width(Fill);
-        if connected(d) && !watch(d) {
-            right = right.push(
-                row![
-                    txt("Управление шумом", 13, p.secondary),
-                    space().width(12),
-                    anc(p, d, false)
-                ]
-                .align_y(Center),
-            );
-        }
-        let mut foot = row![].align_y(Center).spacing(10);
-        if self.demo && connected(d) {
-            foot = foot
-                .push(glyph(icon!("battery"), 22., p.secondary))
-                .push(txt(
-                    if watch(d) { "Часы" } else { "Левый" },
-                    12,
-                    p.secondary,
-                ))
-                .push(gauge(p, d, 0))
-                .push(digits(
-                    percent(d.battery.left.or(d.battery.device)),
-                    12,
-                    p.secondary,
-                ))
-        } else {
-            foot = foot.push(connect(p, d)).push(space().width(Fill))
-        }
-        right = right.push(
-            foot.push(space().width(14)).push(flat(
-                p,
-                row![
-                    txt("Подробнее", 13, p.secondary),
-                    glyph(icon!("chevron"), 16., p.muted)
-                ]
-                .spacing(8)
-                .align_y(Center),
-                select(d),
-            )),
-        );
-        let picture = press(
-            p,
-            self.visuals.art(d, if self.narrow() { 178. } else { 232. }),
-            Color::TRANSPARENT,
-            select(d),
-        )
-        .width(if self.narrow() { Fill } else { FillPortion(2) })
-        .padding(0);
-        let feature = if self.narrow() {
-            hero(p, column![picture, right].spacing(14))
-        } else {
-            hero(
-                p,
-                row![picture, container(right).width(FillPortion(3))]
-                    .spacing(22)
-                    .align_y(Center),
-            )
-        }
-        .padding([16, 24]);
-        let mut body = column![heading, feature].spacing(16);
-        if connected(d) && !watch(d) {
-            let mut cards = Vec::new();
-            for (title, subtitle, icon, color, mode) in [
-                (
-                    "Фокус на работе",
-                    "Шумоподавление",
-                    icon!("radar"),
-                    p.accent,
-                    Noise::On,
-                ),
-                (
-                    "Разговор",
-                    "Прозрачность",
-                    icon!("sound"),
-                    p.blue,
-                    Noise::Transparency,
-                ),
-                (
-                    "Обычный режим",
-                    "Отключить ANC",
-                    icon!("power"),
-                    p.iris,
-                    Noise::Off,
-                ),
-            ] {
-                cards.push(
-                    panel(
-                        p,
-                        item(p, icon, color, title, subtitle, cmd(d, Command::Anc(mode))),
-                    )
-                    .padding([12, 14])
-                    .into(),
-                );
-            }
+        let mut body = column![self.showcase(p, d, false), space().height(5)].spacing(16);
+        if self.state.devices.len() > 1 {
             body = body
-                .push(bold("Умные сценарии", 17, p.text))
-                .push(self.grid(cards));
-        }
-        let mut others = column![section(p, "Другие устройства", Page::Devices)].spacing(8);
-        for other in self
-            .state
-            .devices
-            .iter()
-            .filter(|other| other.id != d.id)
-            .take(2)
-        {
-            others = others.push(device_row(p, other))
-        }
-        if self.state.devices.len() < 2 {
-            others = others.push(item(
-                p,
-                icon!("plus"),
-                p.accent,
-                "Добавить устройство",
-                "Поиск поблизости",
-                Message::Go(Page::Add),
-            ))
-        }
-        body.push(self.split(panel(p, others).padding(18), self.recent(p, 2)))
-            .into()
-    }
-    fn grid(&self, cards: Vec<View>) -> View {
-        let mut grid = column![].spacing(16);
-        let mut line = row![].spacing(16);
-        let count = if self.narrow() { 1 } else { 3 };
-        let n = cards.len();
-        for (i, card) in cards.into_iter().enumerate() {
-            line = line.push(card);
-            if (i + 1) % count == 0 || i + 1 == n {
-                grid = grid.push(line);
-                line = row![].spacing(16)
-            }
-        }
-        grid.into()
-    }
-    fn card(&self, p: Palette, d: &DeviceState) -> View {
-        let top = row![
-            tile(kind(d), tint(p, d)),
-            space().width(Fill),
-            badge(p, d),
-            glyph(icon!("chevron"), 16., p.muted)
-        ]
-        .spacing(7)
-        .align_y(Center);
-        let name = column![
-            top,
-            self.visuals.art(d, 94.),
-            bold(&d.name, 17, p.text),
-            txt(transport(d), 12, p.muted)
-        ]
-        .spacing(8);
-        let mut card = column![
-            press(p, name, Color::TRANSPARENT, select(d))
-                .width(Fill)
-                .padding(0),
-            space().height(Fill),
-            stats(p, d, true)
-        ]
-        .spacing(16);
-        card = card.push(if connected(d) && !watch(d) {
-            anc(p, d, true)
+                .push(section(
+                    p,
+                    "Другие устройства",
+                    flat(
+                        p,
+                        txt("Все устройства", 13, p.accent),
+                        Message::Go(Page::Devices),
+                    ),
+                ))
+                .push(
+                    self.device_list(
+                        p,
+                        self.state
+                            .devices
+                            .iter()
+                            .filter(|other| other.id != d.id)
+                            .take(3),
+                        false,
+                    ),
+                );
         } else {
-            connect(p, d)
-        });
-        panel(p, card).padding(16).height(342).into()
+            body = body
+                .push(section(
+                    p,
+                    "Последние события",
+                    flat(
+                        p,
+                        txt("Все события", 13, p.accent),
+                        Message::Go(Page::Activity),
+                    ),
+                ))
+                .push(panel(p, self.events(p, 3, 0)));
+        }
+        body.into()
     }
     pub(super) fn devices(&self, p: Palette) -> View {
-        let mut body = column![title(
-            p,
-            "Устройства",
-            container(segments(
-                p,
-                ["Все", "Наушники", "Часы"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, s)| (s, i == self.filter as usize, Message::Filter(i as u8)))
-                    .collect()
-            ))
-            .width(316)
-        )]
-        .spacing(16);
         if self.state.devices.is_empty() {
-            return body.push(self.empty(p)).into();
+            return self.empty(p);
         }
-        body = body.push(
-            panel(
-                p,
-                row![
-                    glyph(icon!("bt"), 20., p.blue),
-                    bold(
-                        if self.demo {
-                            "Виртуальная сеть"
-                        } else {
-                            "Bluetooth"
-                        },
-                        14,
-                        p.text
-                    ),
-                    dot(p.online, 6.),
-                    space().width(Fill),
-                    txt(
-                        if self.demo {
-                            "Виртуальная сеть · Emulator Mode"
-                        } else {
-                            "Bluetooth · реальный режим"
-                        },
-                        13,
-                        p.secondary
-                    )
-                ]
-                .spacing(12)
-                .align_y(Center),
-            )
-            .padding([15, 18]),
+        let filter = segments(
+            p,
+            ["Все", "Наушники", "Часы"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| (s, i == self.filter as usize, Message::Filter(i as u8)))
+                .collect(),
+            false,
         );
-        let cards: Vec<View> = self
+        let q = self.query.trim().to_lowercase();
+        let mut devices = self
             .state
             .devices
             .iter()
             .filter(|d| {
                 (self.filter == 0 || self.filter == 1 + u8::from(watch(d)))
-                    && d.name
-                        .to_lowercase()
-                        .contains(&self.query.trim().to_lowercase())
+                    && d.name.to_lowercase().contains(&q)
             })
-            .map(|d| self.card(p, d))
-            .collect();
-        if cards.is_empty() {
-            body = body.push(txt(
-                "Нет совпадений. Измените запрос или фильтр",
+            .peekable();
+        let results = if devices.peek().is_none() {
+            container(txt(
+                "Нет совпадений. Измените запрос или фильтр.",
                 14,
                 p.muted,
             ))
-        } else {
-            body = body.push(self.grid(cards))
-        }
-        let actions = column![
-            bold("Быстрые действия", 17, p.text),
-            item(
-                p,
-                icon!("bt"),
-                p.blue,
-                "Параметры связи",
-                "Транспорт и эмуляция",
-                Message::Go(Page::Settings)
-            ),
-            item(
-                p,
-                icon!("plus"),
-                p.mint,
-                "Добавить устройство",
-                "Поиск поблизости",
-                Message::Go(Page::Add)
-            )
-        ]
-        .spacing(8);
-        body.push(self.split(self.recent(p, 2), panel(p, actions).padding(18)))
+            .center_x(Fill)
+            .center_y(180)
             .into()
+        } else {
+            self.device_list(p, devices, false)
+        };
+        column![
+            row![
+                container(filter).width(306),
+                space().width(Fill),
+                control(p, "Добавить", true, Message::Go(Page::Add))
+            ]
+            .align_y(Center),
+            results
+        ]
+        .spacing(18)
+        .into()
     }
     pub(super) fn details(&self, p: Palette) -> View {
         let Some(d) = self.current() else {
             return self.empty(p);
         };
-        let heading = row![
-            flat(
-                p,
-                glyph(icon!("back"), 22., p.secondary),
-                Message::Go(Page::Devices)
-            ),
-            glyph(kind(d), 24., tint(p, d)),
-            bold(&d.name, 22, p.text),
-            space().width(Fill),
-            connect(p, d)
-        ]
-        .spacing(10)
-        .align_y(Center);
-        let art = self.visuals.art(d, if self.narrow() { 180. } else { 268. });
-        let art: View =
-            if self.visuals.enabled && d.model == Model::HuaweiFreeBuds5i && connected(d) {
-                press(p, art, Color::TRANSPARENT, Message::Replay(d.id.clone()))
-                    .padding(0)
-                    .width(Fill)
-                    .into()
+        let mut info = vec![line(
+            p,
+            "Подключение",
+            if self.demo {
+                "Локальный эмулятор"
             } else {
-                art
-            };
-        let mut meter = column![art].spacing(18);
-        if watch(d) {
-            meter = meter.push(self.visuals.choices(p, d));
-        }
-        meter = meter.push(stats(p, d, false));
-        if self.demo && connected(d) {
-            meter = meter.push(bold("Заряд в эмуляторе", 15, p.text));
-            for (index, (label, _)) in cells(d).into_iter().enumerate() {
-                meter = meter.push(
-                    row![
-                        container(txt(label, 13, p.secondary)).width(68),
-                        gauge(p, d, index)
-                    ]
-                    .align_y(Center),
-                )
-            }
-        }
-        let status = column![
-            row![
-                bold("Соединение", 17, p.text),
-                space().width(Fill),
-                badge(p, d)
-            ]
-            .align_y(Center),
-            row![
-                glyph(icon!("bt"), 18., p.blue),
-                txt(transport(d), 14, p.secondary)
-            ]
-            .spacing(8)
-            .align_y(Center),
-            txt(
-                if self.demo {
-                    "Виртуальное устройство"
-                } else {
-                    PLATFORM
-                },
-                13,
-                p.muted
-            )
-        ]
-        .spacing(14);
-        let mut tools = column![panel(p, status)].spacing(16).width(Fill);
+                PLATFORM
+            },
+            txt(transport(d), 13, p.secondary),
+        )];
         if connected(d) {
-            if d.capabilities.anc {
-                tools = tools.push(panel(
-                    p,
-                    column![bold("Управление шумом", 17, p.text), anc(p, d, false)].spacing(16),
-                ))
-            }
-            if d.capabilities.equalizer {
-                let presets = [
-                    ("Стандарт", Equalizer::Default),
-                    ("Басы", Equalizer::Bass),
-                    ("Высокие", Equalizer::Treble),
-                ];
-                let opts = presets
-                    .into_iter()
-                    .map(|(s, n)| (s, d.eq == Some(n), cmd(d, Command::Eq(n))))
-                    .collect();
-                let mut eq = column![bold("Эквалайзер", 17, p.text), segments(p, opts)].spacing(16);
-                if let Some(preset) = d.eq {
-                    eq = eq.push(curve(p, preset))
-                }
-                tools = tools.push(panel(p, eq));
-            }
-            if watch(d) {
-                tools = tools.push(panel(
-                    p,
-                    column![
-                        bold("Управление часами", 17, p.text),
-                        item(
-                            p,
-                            icon!("watch"),
-                            p.iris,
-                            "Синхронизировать время",
-                            "Время и часовой пояс компьютера",
-                            Message::Sync(d.id.clone())
-                        ),
-                        item(
-                            p,
-                            icon!("activity"),
-                            p.blue,
-                            "Тестовое уведомление",
-                            "Отправить «Plugbay · Test»",
-                            Message::Notify(d.id.clone())
-                        )
-                    ]
-                    .spacing(12),
-                ));
-            }
-            tools = tools.push(
-                panel(
-                    p,
-                    row![
-                        glyph(icon!("battery"), 20., p.highlight),
-                        txt(
-                            format!("Обновлено в {}", when(d.last_sync.unwrap_or(0))),
-                            13,
-                            p.secondary
-                        ),
-                        space().width(Fill),
-                        pill(
-                            p,
-                            icon!("radar"),
-                            "Обновить",
-                            false,
-                            cmd(d, Command::Battery)
-                        )
-                    ]
-                    .spacing(9)
-                    .align_y(Center),
-                )
-                .padding(14),
-            );
-        }
-        column![heading, self.split(hero(p, meter), tools)]
-            .spacing(16)
-            .into()
-    }
-    pub(super) fn settings(&self, p: Palette) -> View {
-        let setting = |s: &str, sub: &str, on, msg| {
-            row![
-                column![bold(s, 14, p.text), txt(sub, 12, p.secondary)]
-                    .spacing(6)
-                    .width(Fill),
-                toggle(p, on, msg)
-            ]
-            .align_y(Center)
-            .spacing(12)
-        };
-        let mut options = column![
-            bold("Общие", 17, p.text),
-            setting(
-                "Тёмная тема",
-                "Оформление текущего окна",
-                self.theme.mode == Mode::Dark,
-                Message::Theme
-            ),
-            setting(
-                "Анимация устройств",
-                "Открытие кейса и смена цвета часов",
-                self.visuals.enabled,
-                Message::Motion
-            )
-        ]
-        .spacing(28);
-        if !self.demo {
-            options = options.push(setting(
-                "Обновлять показания",
-                "Раз в 30 секунд",
-                self.poll,
-                Message::Poll,
-            ))
-        }
-        let info=column![bold("Транспорт",17,p.text),txt(if self.demo{"Локальный эмулятор"}else{PLATFORM},14,p.secondary),txt(if self.demo{"Виртуальные устройства работают без доступа к Bluetooth. При повторном запуске настройки сбрасываются."}else{"Наушники: Bluetooth Classic. Часы: BLE GATT. Для подключения часов подтвердите сопряжение на их экране."},14,p.muted),pill(p,icon!("devices"),"Устройства",false,Message::Go(Page::Devices))].spacing(18);
-        let virtual_devices = column![
-            row![
-                dot(p.nearby, 6.),
-                txt(
-                    "HUAWEI FreeBuds 5i · заряд, ANC, эквалайзер",
-                    12,
-                    p.secondary
-                )
-            ]
-            .spacing(8)
-            .align_y(Center),
-            row![
-                dot(p.mint, 6.),
-                txt("CMF Buds Pro 2 · заряд, ANC, эквалайзер", 12, p.secondary)
-            ]
-            .spacing(8)
-            .align_y(Center),
-            row![
-                dot(p.iris, 6.),
-                txt(
-                    "CMF Watch Pro 2 · заряд, цвета корпуса и события",
-                    12,
-                    p.secondary
-                )
-            ]
-            .spacing(8)
-            .align_y(Center)
-        ]
-        .spacing(7);
-        let mut emulator = column![
-            row![
-                column![
-                    bold("Режим эмулятора", 15, p.text),
-                    txt(
-                        "Локальный симулятор с синтетическими показаниями для разработки, проверки интерфейса и скриншотов.",
-                        13,
-                        p.secondary
-                    )
-                ]
-                .spacing(8)
-                .width(Fill),
-                toggle(p, self.demo, Message::Demo)
-            ]
-            .spacing(16)
-            .align_y(Center),
-            txt(
-                "Режим нужен для разработки, проверки интерфейса и анимаций, а также скриншотов без Bluetooth-оборудования. Команды остаются локальными и не отправляются настоящим устройствам. Для обычного использования оставьте режим выключенным.",
-                13,
-                p.muted
-            ),
-            virtual_devices,
-            txt(
-                if self.demo {
-                    "Сейчас активны все три виртуальных устройства. Состояние можно сбросить отдельно."
-                } else {
-                    "При включении появятся FreeBuds 5i, Watch Pro 2 и Buds Pro 2. Изначально режим выключен; CLI-флаг --mock включает его при запуске для скриптов."
-                },
-                12,
-                p.secondary
-            )
-        ]
-        .spacing(14);
-        if self.demo {
-            emulator = emulator.push(pill(
+            let busy = self
+                .pending
+                .blocks(&Action::Request(d.id.clone(), Command::Battery));
+            info.push(line(
                 p,
-                icon!("power"),
-                "Сбросить состояние эмулятора",
-                false,
-                Message::ResetDemo,
+                "Показания",
+                &d.last_sync
+                    .map(|time| format!("Обновлено в {}", when(time)))
+                    .unwrap_or_default(),
+                control(
+                    p,
+                    if busy {
+                        "Обновление…"
+                    } else {
+                        "Обновить"
+                    },
+                    false,
+                    (!busy).then(|| cmd(d, Command::Battery)),
+                ),
             ));
         }
-        let emulator = panel(
+        let mut body = column![self.showcase(p, d, true), group(p, info)].spacing(22);
+        if self.demo && connected(d) {
+            let mut bars = row![].spacing(25);
+            for (i, (label, value)) in cells(d).into_iter().enumerate() {
+                let value = self
+                    .preview
+                    .as_ref()
+                    .filter(|(id, n, _)| *n == i && id == &d.id)
+                    .map(|(_, _, v)| *v)
+                    .or(value);
+                bars = bars.push(
+                    column![
+                        row![
+                            txt(label, 13, p.secondary),
+                            space().width(Fill),
+                            txt(percent(value), 13, p.text)
+                        ],
+                        gauge(p, d, i, value)
+                    ]
+                    .width(Fill)
+                    .spacing(7),
+                );
+            }
+            body = body
+                .push(column![bold("Заряд в эмуляторе", 14, p.text), panel(p, bars)].spacing(10));
+        }
+        body.into()
+    }
+    pub(super) fn settings(&self, p: Palette) -> View {
+        let mut general = vec![line(
             p,
-            column![bold("Разработка и проверка", 17, p.text), emulator].spacing(16),
-        );
-        column![
-            title(
+            "Тёмная тема",
+            "",
+            toggle(p, self.theme.mode == Mode::Dark, Message::Theme),
+        )];
+        if self.visuals.software {
+            general.push(line(
                 p,
-                "Настройки",
-                txt(
-                    concat!("Plugbay   ·   ", env!("CARGO_PKG_VERSION")),
-                    13,
-                    p.muted
-                )
-            ),
-            self.split(panel(p, options), panel(p, info)),
-            emulator
+                "Модели устройств",
+                "Для поворота и анимации нужен графический ускоритель.",
+                txt("Статичные", 13, p.muted),
+            ));
+        } else {
+            general.push(line(
+                p,
+                "Анимация устройств",
+                "Открывать кейс и плавно менять ракурс",
+                toggle(p, self.visuals.enabled, Message::Motion),
+            ));
+        }
+        if !self.demo {
+            general.push(line(
+                p,
+                "Обновлять показания",
+                "Каждые 30 секунд",
+                toggle(p, self.poll, Message::Poll),
+            ));
+        }
+        let mut mode = vec![line(
+            p,
+            "Режим эмулятора",
+            "Семь виртуальных устройств без доступа к Bluetooth. Выбор сохранится после перезапуска.",
+            toggle(p, self.demo, Message::Demo),
+        )];
+        if self.demo {
+            mode.push(line(
+                p,
+                "Сбросить показания",
+                "Вернуть исходный заряд и настройки устройств",
+                control(p, "Сбросить", false, Message::ResetDemo),
+            ));
+        }
+        column![
+            bold("Общие", 15, p.text),
+            group(p, general),
+            space().height(4),
+            bold("Устройства", 15, p.text),
+            group(p, mode),
+            line(
+                p,
+                "Plugbay",
+                PLATFORM,
+                txt(env!("CARGO_PKG_VERSION"), 12, p.muted)
+            )
         ]
-        .spacing(20)
+        .spacing(14)
         .into()
     }
     pub(super) fn add(&self, p: Palette) -> View {
-        let mut page = column![title(
-            p,
-            "Добавить устройство",
-            flat(
+        let searching = self.state.scanning || self.pending.blocks(&Action::Scan);
+        let line = if self.demo {
+            line(
                 p,
-                txt("К устройствам", 13, p.accent),
-                Message::Go(Page::Devices)
+                "Эмулятор включён",
+                "Для поиска реальных устройств переключитесь на Bluetooth.",
+                control(p, "Включить Bluetooth-режим", false, Message::Demo),
             )
-        )]
-        .spacing(16);
-        if self.demo {
-            page=page.push(panel(p,column![bold("Доступны три виртуальных устройства",17,p.text),txt("Чтобы найти физическое устройство, переключитесь на Bluetooth и запустите поиск.",14,p.secondary),pill(p,icon!("bt"),"Перейти к Bluetooth",false,Message::Demo)].spacing(14)))
-        } else if self.state.scanning {
-            page = page.push(txt("Поиск устройств…", 14, p.secondary));
         } else {
-            page=page.push(panel(p,column![bold("Поиск поблизости",17,p.text),txt("Сначала выполните сопряжение наушников в системе. Подключение часов запускает сопряжение и синхронизацию времени.",14,p.secondary),pill(p,icon!("search"),"Начать поиск",true,Message::Do(Action::Scan))].spacing(14)))
-        }
-        for d in &self.state.devices {
-            page = page.push(
-                panel(
+            line(
+                p,
+                "Поиск поблизости",
+                "Сопрягите наушники в системе. При подключении часов подтвердите запрос на их экране.",
+                control(
                     p,
-                    row![container(device_row(p, d)).width(Fill), connect(p, d)]
-                        .spacing(12)
-                        .align_y(Center),
-                )
-                .padding([8, 16]),
+                    if searching {
+                        "Идёт поиск…"
+                    } else {
+                        "Начать поиск"
+                    },
+                    true,
+                    (!searching).then_some(Message::Do(Action::Scan)),
+                ),
             )
+        };
+        let mut body = column![panel(p, line)].spacing(18);
+        if !self.state.devices.is_empty() {
+            body = body.push(self.device_list(p, self.state.devices.iter(), true));
         }
-        page.into()
+        body.into()
+    }
+    pub(super) fn activity(&self, p: Palette) -> View {
+        let filters = ["Все", "Подключения", "Заряд", "Настройки"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (s, i == self.filter as usize, Message::Filter(i as u8)))
+            .collect();
+        column![
+            container(segments(p, filters, false)).max_width(506),
+            panel(p, self.events(p, 100, self.filter))
+        ]
+        .spacing(16)
+        .into()
     }
     fn events(&self, p: Palette, limit: usize, filter: u8) -> View {
-        let mut list = column![].spacing(8);
+        let mut list = column![].spacing(3);
         let mut count = 0;
         for e in &self.state.activity {
             let (id, category, heading, icon, ink) = match &e.event {
@@ -822,12 +677,15 @@ impl App {
             }
             let d = self.state.devices.iter().find(|d| Some(&d.id) == id);
             let name = d.map_or("Plugbay", |d| d.name.as_str());
+            if count > 0 {
+                list = list.push(rule(p));
+            }
             let line = row![
-                tile(icon, ink),
+                glyph(icon, 18., ink),
                 column![txt(heading, 14, p.text), txt(name, 12, p.muted)]
                     .spacing(4)
                     .width(Fill),
-                digits(when(e.time), 12, p.muted),
+                txt(when(e.time), 12, p.muted),
                 glyph(icon!("chevron"), 16., p.muted)
             ]
             .spacing(12)
@@ -852,52 +710,4 @@ impl App {
         }
         list.into()
     }
-    fn recent(&self, p: Palette, n: usize) -> View {
-        panel(
-            p,
-            column![
-                section(p, "Последние события", Page::Activity),
-                self.events(p, n, 0)
-            ]
-            .spacing(8),
-        )
-        .padding(18)
-        .into()
-    }
-    pub(super) fn activity(&self, p: Palette) -> View {
-        let opts = ["Все", "Подключения", "Заряд", "Система"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| (s, i == self.filter as usize, Message::Filter(i as u8)))
-            .collect();
-        column![
-            title(p, "Активность", txt("Текущий сеанс", 13, p.secondary)),
-            container(segments(p, opts)).max_width(560),
-            panel(p, self.events(p, 100, self.filter))
-        ]
-        .spacing(18)
-        .into()
-    }
-}
-/// Schematic preset shape, not device telemetry or a measured frequency response.
-fn curve(p: Palette, eq: Equalizer) -> View {
-    let points = match eq {
-        Equalizer::Default => [34, 34, 34, 34, 34, 34],
-        Equalizer::Bass => [13, 15, 29, 36, 37, 38],
-        Equalizer::Treble => [38, 37, 36, 29, 15, 13],
-    };
-    let mut bars = row![].spacing(4);
-    for (i, y) in points.into_iter().enumerate() {
-        bars = bars.push(
-            column![
-                space().height(y as f32),
-                chip(space(), p.highlight, 3.).width(Fill).height(4),
-                space().height((50 - y) as f32),
-                digits(["60", "250", "1k", "3k", "8k", "16k"][i], 11, p.muted)
-            ]
-            .align_x(Center)
-            .width(Fill),
-        )
-    }
-    chip(bars, p.well, 12.).padding(14).width(Fill).into()
 }

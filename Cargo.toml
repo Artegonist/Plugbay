@@ -9,17 +9,19 @@ default-members = ["crates/plugbay-ui"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-rc.2"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-only"
 
 [workspace.dependencies]
 plugbay-core = { path = "crates/plugbay-core" }
-plugbay-bt = { path = "crates/plugbay-bt" }
+plugbay-bt = { path = "crates/plugbay-bt", default-features = false }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "io-util", "macros", "time"] }
 
-# Keep the first decode of the animation sheet fast in development builds too.
-[profile.dev.package.image-webp]
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
 opt-level = 2

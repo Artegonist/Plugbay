@@ -1,10 +1,13 @@
 use serde::Deserialize;
 use std::{env, fs, io, path::Path, path::PathBuf};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub emulator_mode: bool,
+    pub theme: Option<crate::theme::Mode>,
+    pub reduce_motion: bool,
+    pub disable_polling: bool,
 }
 
 fn path() -> Option<PathBuf> {
@@ -44,17 +47,13 @@ impl Settings {
         command_line_override || self.emulator_mode
     }
 
-    fn encode_emulator_mode(enabled: bool) -> String {
-        format!("emulator_mode = {enabled}\n")
-    }
-
-    pub fn save_emulator_mode(enabled: bool) -> Result<(), String> {
+    pub fn save(self) -> Result<(), String> {
         let file =
             path().ok_or_else(|| "Не удалось определить каталог настроек Plugbay".to_string())?;
-        Self::save_to(&file, enabled)
+        self.save_to(&file)
     }
 
-    fn save_to(file: &Path, enabled: bool) -> Result<(), String> {
+    fn save_to(self, file: &Path) -> Result<(), String> {
         let parent = file
             .parent()
             .ok_or_else(|| "Не удалось определить каталог настроек Plugbay".to_string())?;
@@ -73,7 +72,11 @@ impl Settings {
                 .open(&temporary)
                 .map_err(|error| error.to_string())?;
             output
-                .write_all(Self::encode_emulator_mode(enabled).as_bytes())
+                .write_all(
+                    toml::to_string(&self)
+                        .map_err(|err| err.to_string())?
+                        .as_bytes(),
+                )
                 .map_err(|error| error.to_string())?;
             output.sync_all().map_err(|error| error.to_string())?;
             fs::rename(&temporary, file).map_err(|error| error.to_string())?;
@@ -101,12 +104,12 @@ mod tests {
     #[test]
     fn emulator_mode_persists_and_rejects_unknown_fields() {
         assert!(
-            Settings::parse(&Settings::encode_emulator_mode(true))
+            Settings::parse("emulator_mode = true")
                 .unwrap()
                 .emulator_mode
         );
         assert!(
-            !Settings::parse(&Settings::encode_emulator_mode(false))
+            !Settings::parse("emulator_mode = false")
                 .unwrap()
                 .emulator_mode
         );
@@ -123,9 +126,16 @@ mod tests {
             .as_nanos();
         let directory = env::temp_dir().join(format!("plugbay-settings-{stamp}"));
         let file = directory.join("settings.toml");
-        Settings::save_to(&file, true).unwrap();
+        let settings = Settings {
+            emulator_mode: true,
+            theme: Some(crate::theme::Mode::Light),
+            reduce_motion: true,
+            disable_polling: true,
+        };
+        settings.save_to(&file).unwrap();
+        assert_eq!(Settings::load_from(&file).unwrap(), settings);
         assert!(Settings::load_from(&file).unwrap().emulator_mode);
-        Settings::save_to(&file, false).unwrap();
+        Settings::default().save_to(&file).unwrap();
         assert!(!Settings::load_from(&file).unwrap().emulator_mode);
         #[cfg(unix)]
         {

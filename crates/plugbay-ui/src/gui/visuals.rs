@@ -1,17 +1,10 @@
-//! One short transition at a time. No repaint timer while the UI is at rest.
+//! The lid pivots on its hinge; the buds clear the case before separating.
+//! Replays first return to the seated pose instead of snapping to frame zero.
 use super::*;
-use iced::{
-    Rectangle,
-    time::Instant,
-    widget::{image, stack},
-};
+use glam::{Mat4, Vec3};
+use iced::{Point, time::Instant};
+use model::Pose;
 use std::collections::HashMap;
-
-const TILE: u32 = 448;
-const SIDE: u32 = 6;
-const LAST: u32 = SIDE * SIDE - 1;
-const CASE_MS: u64 = 1200;
-const FADE_MS: u64 = 300;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Finish {
@@ -20,162 +13,324 @@ pub(super) enum Finish {
     Ash,
     Orange,
 }
-
+impl Finish {
+    fn color(self) -> [f32; 4] {
+        match self {
+            Self::Graphite => [0.22, 0.23, 0.25, 0.],
+            Self::Ash => [0.77, 0.765, 0.735, 1.],
+            Self::Orange => [0.98, 0.34, 0.11, 0.],
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+enum Motion {
+    Open,
+    Close,
+    Replay,
+    Color(Finish),
+    Reset(f32),
+}
 struct Transition {
     id: DeviceId,
     start: Instant,
     duration: Duration,
     progress: f32,
-    previous: Option<Finish>,
+    motion: Motion,
 }
 
 pub(super) struct Visuals {
-    case: image::Handle,
-    watches: [image::Handle; 3],
-    pub textures: Vec<iced_runtime::image::Allocation>,
     finishes: HashMap<DeviceId, Finish>,
-    transition: Option<Transition>,
+    animation: Option<Transition>,
     pub enabled: bool,
+    pub software: bool,
+    pub drag: Option<Point>,
+    pub angle: f32,
+    #[cfg(feature = "capture")]
+    pub capture_pose: Option<(f32, f32)>,
 }
-
 impl Default for Visuals {
     fn default() -> Self {
         Self {
-            case: image::Handle::from_bytes(
-                include_bytes!("../../assets/devices/freebuds-nebula.webp").as_slice(),
-            ),
-            watches: [
-                include_bytes!("../../assets/devices/watch-graphite.webp").as_slice(),
-                include_bytes!("../../assets/devices/watch-ash.webp").as_slice(),
-                include_bytes!("../../assets/devices/watch-orange.webp").as_slice(),
-            ]
-            .map(image::Handle::from_bytes),
-            textures: Vec::new(),
             finishes: HashMap::new(),
-            transition: None,
+            animation: None,
             enabled: true,
+            software: false,
+            drag: None,
+            angle: 0.,
+            #[cfg(feature = "capture")]
+            capture_pose: None,
         }
     }
 }
+fn smooth(v: f32) -> f32 {
+    let t = v.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+fn shift(x: f32, y: f32, z: f32) -> Mat4 {
+    Mat4::from_translation(Vec3::new(x, y, z))
+}
+fn rx(deg: f32) -> Mat4 {
+    Mat4::from_rotation_x(deg.to_radians())
+}
+fn ry(deg: f32) -> Mat4 {
+    Mat4::from_rotation_y(deg.to_radians())
+}
+fn rz(deg: f32) -> Mat4 {
+    Mat4::from_rotation_z(deg.to_radians())
+}
+fn scale(mm: f32) -> Mat4 {
+    Mat4::from_scale(Vec3::splat(2. / mm))
+}
+
+fn transforms(model: Model, phase: f32, angle: f32) -> [[f32; 16]; 4] {
+    let orbit = ry(angle);
+    let pose = match model {
+        Model::HuaweiFreeBuds5i => {
+            let lid = smooth(phase / 0.45);
+            let lift = smooth((phase - 0.34) / 0.66);
+            let turn = smooth((phase - 0.62) / 0.38);
+            let view = scale(81. + lift * 31.) * orbit * rx(-70.) * shift(0., 0., -1. - lift * 23.);
+            let body = view * rz(-17.);
+            let bud = |side: f32| {
+                let mut from = Vec3::new(side * 4.21, -5.74, 8.82);
+                from = rz(-17.).transform_point3(from);
+                let center = from.lerp(Vec3::new(side * 13., -13.67, 8.82), turn);
+                view * shift(center.x, center.y, center.z + 57. * lift)
+                    * rz((-17. - side * 56.5) * (1. - turn) - side * 24.85 * turn)
+                    * ry(side * 9.75 * turn)
+                    * rx(-1. - 25.52 * turn)
+            };
+            [
+                body,
+                body * shift(0., 12.84, 4.65) * rx(-103. * lid),
+                bud(-1.),
+                bud(1.),
+            ]
+        }
+        Model::CmfBuds2Pro | Model::NothingEar2 | Model::NothingEarA | Model::NothingEar2024 => {
+            let t = smooth(phase);
+            let offset = if model == Model::CmfBuds2Pro { 7. } else { 5. };
+            let bud = |side: f32| {
+                scale(64.)
+                    * orbit
+                    * rx(-80.)
+                    * shift(side * (11. + 6. * t), 0., offset + side * 3. * t)
+                    * ry(side * (6. + 14. * t))
+                    * rz(side * (55. - 21. * t))
+            };
+            [Mat4::IDENTITY, Mat4::IDENTITY, bud(-1.), bud(1.)]
+        }
+        Model::CmfWatch2Pro => {
+            let view = scale(96.)
+                * orbit
+                * rz(-12.)
+                * rx(-22.)
+                * ry(-36. - (1. - smooth(phase)) * 35.)
+                * shift(0., 0., 20.);
+            [view; 4]
+        }
+        _ => {
+            [scale(246.)
+                * orbit
+                * rx(-74.)
+                * rz(-34. - (1. - smooth(phase)) * 48.)
+                * shift(0., 0., 5.); 4]
+        }
+    };
+    pose.map(|m| m.to_cols_array())
+}
 
 impl Visuals {
-    pub fn preload(&self) -> Task<Message> {
-        Task::batch(
-            std::iter::once(&self.case)
-                .chain(&self.watches)
-                .map(|handle| iced_runtime::image::allocate(handle.clone()).map(Message::Loaded)),
-        )
+    pub fn clear_finishes(&mut self) {
+        self.finishes.clear();
     }
-
+    pub fn grab(&mut self, pos: Point) {
+        if !self.software
+            && !matches!(
+                self.animation.as_ref().map(|t| t.motion),
+                Some(Motion::Reset(_))
+            )
+        {
+            self.drag = Some(pos);
+        }
+    }
+    pub fn turn(&mut self, pos: Point) {
+        if let Some(last) = self.drag {
+            self.drag = Some(pos);
+            self.angle = (self.angle + (pos.x - last.x) * 0.62).clamp(-95., 95.);
+        }
+    }
     pub fn stop(&mut self) {
-        self.transition = None;
+        self.animation = None;
+        self.drag = None;
+        self.angle = 0.;
     }
-
     pub fn playing(&self) -> bool {
-        self.transition.is_some()
+        self.animation.is_some()
     }
-
+    pub fn live(&self) -> bool {
+        self.enabled && !self.software
+    }
     pub fn tick(&mut self, at: Instant) {
-        if let Some(t) = &mut self.transition {
-            let elapsed = at.saturating_duration_since(t.start);
-            if elapsed >= t.duration {
-                self.stop();
-            } else {
-                t.progress = elapsed.as_secs_f32() / t.duration.as_secs_f32();
+        if let Some(t) = &mut self.animation {
+            t.progress =
+                at.saturating_duration_since(t.start).as_secs_f32() / t.duration.as_secs_f32();
+            if let Motion::Reset(from) = t.motion {
+                self.angle = from * (1. - smooth(t.progress));
+            }
+            if t.progress >= 1. {
+                self.animation = None;
             }
         }
     }
-
-    fn start(&mut self, id: DeviceId, ms: u64, previous: Option<Finish>) {
-        self.transition = self.enabled.then(|| Transition {
-            id,
-            start: Instant::now(),
-            duration: Duration::from_millis(ms),
-            progress: 0.,
-            previous,
-        });
-    }
-
-    pub fn case_motion(&mut self, id: DeviceId) {
-        self.start(id, CASE_MS, None);
-    }
-
-    pub fn choose(&mut self, id: DeviceId, next: Finish) {
-        let previous = self.finishes.insert(id.clone(), next).unwrap_or_default();
-        if previous != next {
-            self.start(id, FADE_MS, Some(previous));
+    fn start(&mut self, id: DeviceId, motion: Motion, ms: u64) {
+        if self.live() {
+            self.animation = Some(Transition {
+                id,
+                start: Instant::now(),
+                duration: Duration::from_millis(ms),
+                progress: 0.,
+                motion,
+            });
         }
     }
-
+    pub fn connection(&mut self, id: DeviceId, open: bool) {
+        self.stop();
+        self.start(
+            id,
+            if open { Motion::Open } else { Motion::Close },
+            if open { 800 } else { 570 },
+        );
+    }
+    pub fn replay(&mut self, id: DeviceId) {
+        if !self.playing() && self.drag.is_none() {
+            self.start(id, Motion::Replay, 1280);
+        }
+    }
+    pub fn reset(&mut self, id: DeviceId) {
+        if !self.playing() {
+            if self.live() {
+                self.start(id, Motion::Reset(self.angle), 240);
+            } else {
+                self.angle = 0.;
+            }
+        }
+    }
+    pub fn choose(&mut self, id: DeviceId, next: Finish) {
+        if self.playing() {
+            return;
+        }
+        let previous = self.finishes.insert(id.clone(), next).unwrap_or_default();
+        if previous != next {
+            self.start(id, Motion::Color(previous), 240);
+        }
+    }
     fn finish(&self, d: &DeviceState) -> Finish {
         self.finishes.get(&d.id).copied().unwrap_or_default()
     }
-
     pub fn choices(&self, p: Palette, d: &DeviceState) -> View {
-        let options = [
-            ("Графит", Finish::Graphite),
-            ("Пепельный", Finish::Ash),
-            ("Оранжевый", Finish::Orange),
-        ];
         segments(
             p,
-            options
-                .into_iter()
-                .map(|(name, finish)| {
-                    (
-                        name,
-                        finish == self.finish(d),
-                        Message::Finish(d.id.clone(), finish),
-                    )
-                })
-                .collect(),
+            [
+                ("Графит", Finish::Graphite),
+                ("Пепельный", Finish::Ash),
+                ("Оранжевый", Finish::Orange),
+            ]
+            .into_iter()
+            .map(|(s, c)| (s, c == self.finish(d), Message::Finish(d.id.clone(), c)))
+            .collect(),
+            self.playing(),
         )
     }
-
-    pub fn art(&self, d: &DeviceState, h: f32) -> View {
-        let playing = self.transition.as_ref().filter(|t| t.id == d.id);
-        let picture: View = match d.model {
-            Model::HuaweiFreeBuds5i => {
-                let progress = playing.map_or(1., |t| t.progress);
-                let phase = if connected(d) {
-                    progress
-                } else {
-                    1. - progress
-                };
-                let frame = (phase * LAST as f32).round() as u32;
-                // Square bounds clip the adjacent tiles even in a wide container.
-                image(self.case.clone())
-                    .crop(Rectangle {
-                        x: frame % SIDE * TILE,
-                        y: frame / SIDE * TILE,
-                        width: TILE,
-                        height: TILE,
-                    })
-                    .width(h)
-                    .height(h)
-                    .into()
-            }
-            Model::CmfWatch2Pro => {
-                let render = |finish: Finish| {
-                    image(self.watches[finish as usize].clone())
-                        .width(h)
-                        .height(h)
-                };
-                let current = render(self.finish(d));
-                if let Some(t) = playing
-                    && let Some(old) = t.previous
-                {
-                    let a = t.progress * t.progress * (3. - 2. * t.progress);
-                    stack![render(old).opacity(1. - a), current.opacity(a)].into()
-                } else {
-                    current.into()
+    pub fn art(&self, d: &DeviceState, size: f32, interactive: bool) -> View {
+        let mut phase = if connected(d) { 1. } else { 0. };
+        let finish = self.finish(d);
+        let mut strap = finish.color();
+        let mut angle = if interactive { self.angle } else { 0. };
+        if let Some(t) = self
+            .animation
+            .as_ref()
+            .filter(|t| t.id == d.id && size > 100.)
+        {
+            let x = t.progress;
+            match t.motion {
+                Motion::Open => phase = x,
+                Motion::Close => phase = 1. - x,
+                Motion::Replay => {
+                    phase = if x < 0.39 {
+                        1. - x / 0.39
+                    } else {
+                        (x - 0.39) / 0.61
+                    }
                 }
+                Motion::Color(old) => {
+                    strap = std::array::from_fn(|i| {
+                        old.color()[i] + (strap[i] - old.color()[i]) * smooth(x)
+                    });
+                    angle += 5. * (std::f32::consts::PI * x).sin();
+                }
+                Motion::Reset(_) => {}
             }
-            _ => iced::widget::svg(iced::widget::svg::Handle::from_memory(icon!("cmf")))
-                .width(h * 1.35)
-                .height(h)
-                .into(),
+        }
+        let model = d.model;
+        #[cfg(feature = "capture")]
+        if let Some((frozen_phase, frozen_angle)) = self.capture_pose {
+            phase = frozen_phase;
+            angle = frozen_angle;
+        }
+        let pose = Pose {
+            model,
+            size,
+            matrices: transforms(model, phase, angle),
+            strap,
+            finish: finish as usize,
+            interactive: interactive && !self.software,
+            software: self.software,
         };
-        container(picture).center_x(Fill).height(h).into()
+        container(Element::new(pose))
+            .center_x(Fill)
+            .height(size)
+            .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drag_reset_and_reduced_motion() {
+        let id = DeviceId("test".into());
+        let mut v = Visuals::default();
+        v.grab(Point::ORIGIN);
+        v.turn(Point::new(400., 30.));
+        assert_eq!(v.angle, 95.);
+        v.drag = None;
+        v.reset(id.clone());
+        let start = v.animation.as_ref().unwrap().start;
+        v.tick(start + Duration::from_millis(120));
+        assert!((v.angle - 47.5).abs() < 0.01);
+        v.tick(start + Duration::from_millis(241));
+        assert_eq!(v.angle, 0.);
+        v.enabled = false;
+        v.angle = 65.;
+        v.reset(id);
+        assert!(!v.playing() && v.angle == 0.);
+    }
+    #[test]
+    fn repeated_click_does_not_restart_or_enqueue_motion() {
+        let id = DeviceId("test".into());
+        let mut v = Visuals::default();
+        v.replay(id.clone());
+        let start = v.animation.as_ref().unwrap().start;
+        v.tick(start + Duration::from_millis(500));
+        for _ in 0..50 {
+            v.replay(id.clone());
+        }
+        assert!(v.animation.as_ref().unwrap().progress > 0.38);
+        v.tick(start + Duration::from_millis(1281));
+        assert!(!v.playing());
+        v.enabled = false;
+        v.connection(id, true);
+        assert!(!v.playing());
     }
 }

@@ -3,6 +3,7 @@ pub mod cmf_watch;
 pub mod drivers;
 pub mod huawei_freebuds;
 pub mod nothing_cmf_buds;
+pub mod sony;
 pub use drivers::{DeviceDriver, Transport};
 pub type Result<T> = std::io::Result<T>;
 pub fn invalid() -> std::io::Error {

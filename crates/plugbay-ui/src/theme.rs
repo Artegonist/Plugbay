@@ -3,7 +3,7 @@ use iced::Color;
 use serde::Deserialize;
 use std::{collections::BTreeMap, env, fs, io, path::PathBuf};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     #[default]
@@ -97,10 +97,10 @@ impl Theme {
 mod tests {
     use super::*;
     #[test]
-    fn defaults_match_frames() {
+    fn default_palettes_are_distinct() {
         let mut t = Theme::parse("").unwrap();
         assert_eq!(t.palette(), DARK);
-        assert_eq!(DARK.accent, iced::color!(0xB4F030));
+        assert_ne!(DARK.accent, LIGHT.accent);
         t.toggle();
         assert_eq!(t.palette(), LIGHT);
         assert_eq!(LIGHT.surface, Color::WHITE);

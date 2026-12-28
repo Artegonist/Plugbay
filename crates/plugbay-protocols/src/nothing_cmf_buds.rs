@@ -1,6 +1,6 @@
-//! B172 serial frames; select the CRC seed explicitly, never auto-accept bad frames.
+//! Nothing / CMF serial frames. EQ opcodes and values depend on the product.
 use crate::{Result, arc, check, invalid, modbus, percent};
-use plugbay_core::{BatteryInfo, NoiseControlMode as Mode};
+use plugbay_core::{BatteryInfo, Equalizer, NoiseControlMode as Mode};
 pub const FAMILY: &str = "B172";
 pub const PREFIX: u8 = 0x55;
 pub const SERVICE: u128 = 0xaeac4a03_dff5_498f_843a_34487cf133eb;
@@ -9,11 +9,53 @@ pub const ANC: u16 = 0xc01e;
 pub const SET: u16 = 0xf00f;
 pub const EQ: u16 = 0xc01f;
 pub const SET_EQ: u16 = 0xf010;
+pub const LISTENING: u16 = 0xc050;
+pub const SET_LISTENING: u16 = 0xf01d;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tuning {
+    #[default]
+    Cmf,
+    Nothing,
+}
+
+impl Tuning {
+    pub fn commands(self) -> (u16, u16) {
+        match self {
+            Self::Cmf => (LISTENING, SET_LISTENING),
+            Self::Nothing => (EQ, SET_EQ),
+        }
+    }
+    fn presets(self) -> &'static [Equalizer] {
+        use Equalizer::*;
+        match self {
+            Self::Cmf => &[Dirac, Rock, Electronic, Pop, Vocals, Classical],
+            Self::Nothing => &[Default, Vocals, Treble, Bass],
+        }
+    }
+    pub fn encode(self, preset: Equalizer) -> Result<u8> {
+        self.presets()
+            .iter()
+            .position(|&v| v == preset)
+            .map(|i| i as u8)
+            .ok_or(std::io::ErrorKind::Unsupported.into())
+    }
+    pub fn decode(self, code: u8) -> Result<Equalizer> {
+        self.presets()
+            .get(usize::from(code))
+            .copied()
+            .ok_or(std::io::ErrorKind::Unsupported.into())
+    }
+}
 pub fn mode(data: &[u8]) -> Result<Mode> {
-    match data {
+    let field = data
+        .chunks(3)
+        .find(|item| item.first() == Some(&1))
+        .ok_or_else(invalid)?;
+    match field {
         [1, 1..=4, ..] => Ok(Mode::On),
-        [1, 5, ..] => Ok(Mode::Off),
-        [1, 7, ..] => Ok(Mode::Transparency),
+        [1, 0 | 5, ..] => Ok(Mode::Off),
+        [1, 7 | 0xfe, ..] => Ok(Mode::Transparency),
         _ => Err(invalid()),
     }
 }

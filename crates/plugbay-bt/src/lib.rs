@@ -1,6 +1,8 @@
 //! Host sessions, a bounded worker for iced, and interchangeable wire transports.
+pub mod adapter;
 mod error;
 mod mock;
+#[cfg(feature = "native")]
 mod radio;
 pub use error::TransportError;
 pub use mock::MockTransport;
@@ -10,6 +12,7 @@ use plugbay_core::{
 };
 use plugbay_protocols::drivers::{B172, FreeBuds, Watch};
 pub use plugbay_protocols::{DeviceDriver, Transport};
+#[cfg(feature = "native")]
 pub use radio::PLATFORM;
 use std::{
     collections::HashMap,
@@ -17,7 +20,7 @@ use std::{
     sync::mpsc::{self, SyncSender},
 };
 
-type Result<T> = std::result::Result<T, TransportError>;
+pub type Result<T> = std::result::Result<T, TransportError>;
 
 pub fn clock() -> Command {
     let t = chrono::Local::now();
@@ -47,7 +50,14 @@ impl Session {
     fn new(model: Model, mut link: Link, mut step: impl FnMut(&str)) -> Result<Self> {
         let driver: Box<dyn DeviceDriver> = match model {
             Model::HuaweiFreeBuds5i => Box::new(FreeBuds),
+            Model::SonyXm5 => {
+                step("Чтение функций Sony MDR v2");
+                Box::new(plugbay_protocols::sony::Xm5::open(link.transport())?)
+            }
             Model::CmfBuds2Pro => Box::new(B172::default()),
+            Model::NothingEar2 | Model::NothingEarA | Model::NothingEar2024 => {
+                Box::new(plugbay_protocols::drivers::Buds::nothing())
+            }
             Model::CmfWatch2Pro => {
                 step("Сопряжение: подтвердите запрос на часах");
                 let mut watch = Watch::pair(link.transport(), rand::random())?;
@@ -85,17 +95,31 @@ pub struct DeviceManager {
     scan_warning: Option<(&'static str, TransportError)>,
     sessions: HashMap<DeviceId, Session>,
     demo: bool,
-    radio: radio::Radio,
+    radio: Option<Box<dyn adapter::RadioAdapter>>,
 }
 impl DeviceManager {
-    pub fn new(demo: bool) -> Result<Self> {
-        let mut hub = Self {
+    /// Supply an OS adapter or a test double. Never registers virtual peers.
+    pub fn with_adapter(radio: impl adapter::RadioAdapter + 'static) -> Self {
+        Self {
+            radio: Some(Box::new(radio)),
+            ..Self::empty(false)
+        }
+    }
+    fn empty(demo: bool) -> Self {
+        Self {
             snapshot: Snapshot::default(),
             scan_warning: None,
             sessions: HashMap::new(),
             demo,
-            radio: Default::default(),
-        };
+            radio: None,
+        }
+    }
+    pub fn new(demo: bool) -> Result<Self> {
+        let mut hub = Self::empty(demo);
+        #[cfg(feature = "native")]
+        if !demo {
+            return Ok(Self::with_adapter(radio::Radio::default()));
+        }
         if demo {
             hub.snapshot.bluetooth = true;
             hub.snapshot.log(Event::System {
@@ -105,6 +129,10 @@ impl DeviceManager {
                 ("mock-freebuds", Model::HuaweiFreeBuds5i),
                 ("mock-watch", Model::CmfWatch2Pro),
                 ("mock-cmf", Model::CmfBuds2Pro),
+                ("mock-xm5", Model::SonyXm5),
+                ("mock-ear2", Model::NothingEar2),
+                ("mock-ear-a", Model::NothingEarA),
+                ("mock-ear", Model::NothingEar2024),
             ] {
                 let id = DeviceId(id.into());
                 hub.register(id.clone(), model);
@@ -157,6 +185,10 @@ impl DeviceManager {
         let defaults = match model {
             Model::HuaweiFreeBuds5i => [82, 79, 64],
             Model::CmfBuds2Pro => [72, 68, 94],
+            Model::SonyXm5 => [86, 0, 0],
+            Model::NothingEar2 => [65, 61, 85],
+            Model::NothingEarA => [97, 95, 52],
+            Model::NothingEar2024 => [44, 42, 73],
             _ => [62, 0, 0],
         };
         let b = &d.battery;
@@ -178,10 +210,17 @@ impl DeviceManager {
         } else {
             step(match model {
                 Model::CmfWatch2Pro => "Подключение BLE и поиск сервисов GATT",
-                Model::CmfBuds2Pro => "Поиск сервиса SDP и открытие канала RFCOMM",
+                _ if adapter::serial_service(model).is_ok() => {
+                    "Поиск сервиса SDP и открытие канала RFCOMM"
+                }
                 _ => "Открытие канала Bluetooth Classic (RFCOMM)",
             });
-            Link::Native(self.radio.open(id, model)?)
+            Link::Native(
+                self.radio
+                    .as_mut()
+                    .ok_or(io::ErrorKind::Unsupported)?
+                    .open(id, model)?,
+            )
         };
         let mut session = Session::new(model, link, &mut step)?;
         let caps = session.driver.capabilities();
@@ -229,6 +268,9 @@ impl DeviceManager {
     fn disconnect(&mut self, id: &DeviceId) -> Result<()> {
         self.sessions.remove(id);
         let d = self.device(id)?;
+        if d.connection == Connection::Disconnected {
+            return Ok(());
+        }
         d.connection = Connection::Disconnected;
         d.anc = None;
         d.eq = None;
@@ -300,7 +342,7 @@ impl DeviceManager {
             .map(|(backend, error)| (*backend, error))
     }
 
-    fn merge_scan(&mut self, scan: radio::Scan) -> Result<()> {
+    fn merge_scan(&mut self, scan: adapter::Scan) -> Result<()> {
         self.scan_warning = None;
         self.snapshot.error = None;
         let (found, warning) = match (scan.classic, scan.ble) {
@@ -382,9 +424,10 @@ impl DeviceManager {
             }
             Action::Scan => {
                 if !self.demo {
+                    let radio = self.radio.as_mut().ok_or(io::ErrorKind::Unsupported)?;
                     self.snapshot.scanning = true;
                     publish(&self.snapshot);
-                    let scan = self.radio.scan();
+                    let scan = radio.scan();
                     self.snapshot.scanning = false;
                     self.merge_scan(scan)?;
                 }
@@ -403,10 +446,22 @@ impl DeviceManager {
                         error = Some(e);
                         continue;
                     }
-                    if self.device(&id)?.capabilities.anc
-                        && let Err(e) = self.request(id, Command::ReadAnc)
-                    {
-                        error = Some(e)
+                    let caps = self.device(&id)?.capabilities;
+                    for op in [Command::ReadAnc, Command::ReadEq] {
+                        if caps.supports(op)
+                            && let Err(e) = self.request(id.clone(), op)
+                        {
+                            // Firmware may expose custom presets that we can't name.
+                            if matches!(e, TransportError::Unsupported(_)) && op == Command::ReadEq
+                            {
+                                self.device(&id)?.eq = None;
+                                continue;
+                            }
+                            error = Some(e);
+                            if !self.sessions.contains_key(&id) {
+                                break;
+                            }
+                        }
                     }
                 }
                 error.map_or(Ok(()), Err)
@@ -415,25 +470,39 @@ impl DeviceManager {
     }
 }
 
+/// A closed channel means the worker exited; the inner result is the command outcome.
+pub type Completion = tokio::sync::oneshot::Receiver<Result<()>>;
+type Work = (Action, tokio::sync::oneshot::Sender<Result<()>>);
+
 /// The UI never owns a platform handle or blocks waiting for the radio.
 pub struct Controller {
     pub store: Store,
-    sender: SyncSender<Action>,
+    sender: SyncSender<Work>,
 }
 impl Controller {
     pub fn spawn(demo: bool) -> Self {
+        Self::start(!demo, move || DeviceManager::new(demo))
+    }
+    /// Construct platform handles on the worker. They need not implement Send.
+    pub fn spawn_with<A: adapter::RadioAdapter + 'static>(
+        factory: impl FnOnce() -> A + Send + 'static,
+    ) -> Self {
+        Self::start(true, move || Ok(DeviceManager::with_adapter(factory())))
+    }
+    fn start(
+        runtime_needed: bool,
+        factory: impl FnOnce() -> Result<DeviceManager> + Send + 'static,
+    ) -> Self {
         let store = Store::new(Snapshot::default());
         let output = store.clone();
-        let (sender, rx) = mpsc::sync_channel(16);
+        let (sender, rx) = mpsc::sync_channel::<Work>(16);
         std::thread::spawn(move || {
             let work = || -> Result<()> {
-                let runtime = if demo {
-                    None
-                } else {
-                    Some(tokio::runtime::Runtime::new()?)
-                };
+                let runtime = runtime_needed
+                    .then(tokio::runtime::Runtime::new)
+                    .transpose()?;
                 let _guard = runtime.as_ref().map(|rt| rt.enter());
-                let mut manager = DeviceManager::new(demo)?;
+                let mut manager = factory()?;
                 let publish = |snapshot: &Snapshot| {
                     output.update(|s| {
                         *s = snapshot.clone();
@@ -441,9 +510,10 @@ impl Controller {
                     });
                 };
                 publish(&manager.snapshot);
-                for action in rx {
+                for (action, done) in rx {
                     // The last publication includes the action's diagnostic, if any.
-                    let _ = manager.apply_with_progress(action, publish);
+                    let result = manager.apply_with_progress(action, publish);
+                    let _ = done.send(result);
                 }
                 Ok(())
             };
@@ -460,11 +530,16 @@ impl Controller {
         });
         Self { store, sender }
     }
-    pub fn send(&self, action: Action) -> io::Result<()> {
-        self.sender.try_send(action).map_err(|error| match error {
-            mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
-            mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
-        })
+    /// Resolves only after the final snapshot (including failures) was published.
+    pub fn send(&self, action: Action) -> io::Result<Completion> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.sender
+            .try_send((action, tx))
+            .map(|()| rx)
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
+            })
     }
 }
 
@@ -494,7 +569,7 @@ mod tests {
             } else {
                 (found, denied)
             };
-            manager.merge_scan(radio::Scan { classic, ble }).unwrap();
+            manager.merge_scan(adapter::Scan { classic, ble }).unwrap();
             assert!(manager.snapshot.bluetooth);
             assert_eq!(manager.snapshot.devices.len(), 1);
             assert_eq!(manager.snapshot.devices[0].model, model);
@@ -508,7 +583,7 @@ mod tests {
             );
         }
         manager
-            .merge_scan(radio::Scan {
+            .merge_scan(adapter::Scan {
                 classic: Ok(vec![]),
                 ble: Ok(vec![]),
             })
@@ -521,7 +596,7 @@ mod tests {
     fn failed_scan_preserves_both_causes() {
         let mut hub = DeviceManager::new(false).unwrap();
         let error = hub
-            .merge_scan(radio::Scan {
+            .merge_scan(adapter::Scan {
                 classic: Err(io::ErrorKind::NetworkDown.into()),
                 ble: Err(io::ErrorKind::PermissionDenied.into()),
             })
@@ -580,9 +655,9 @@ mod tests {
     }
 
     #[test]
-    fn emulator_manager_contains_only_the_three_virtual_devices() {
+    fn emulator_manager_contains_only_virtual_devices() {
         let mut hub = DeviceManager::new(true).unwrap();
-        assert_eq!(hub.snapshot.devices.len(), 3);
+        assert_eq!(hub.snapshot.devices.len(), 7);
         assert!(
             hub.snapshot
                 .devices
@@ -601,7 +676,7 @@ mod tests {
         let mut hub = DeviceManager::new(true).unwrap();
         let [h, w, c] = [0, 1, 2].map(|i| hub.snapshot.devices[i].id.clone());
         for (id, mode, preset) in [
-            (c.clone(), Mode::Transparency, Equalizer::Bass),
+            (c.clone(), Mode::Transparency, Equalizer::Rock),
             (h.clone(), Mode::Off, Equalizer::Treble),
         ] {
             hub.apply(Action::Request(id.clone(), Command::Anc(mode)))
@@ -612,7 +687,7 @@ mod tests {
         assert_eq!(hub.device(&c).unwrap().anc, Some(Mode::Transparency));
         assert_eq!(hub.device(&h).unwrap().anc, Some(Mode::Off));
         assert_eq!(hub.device(&h).unwrap().eq, Some(Equalizer::Treble));
-        assert_eq!(hub.device(&c).unwrap().eq, Some(Equalizer::Bass));
+        assert_eq!(hub.device(&c).unwrap().eq, Some(Equalizer::Rock));
         assert!(
             hub.apply(Action::Request(w.clone(), Command::Anc(Mode::On)))
                 .is_err()
@@ -624,6 +699,28 @@ mod tests {
         assert_eq!(hub.device(&c).unwrap().battery.left, Some(0));
         assert_eq!(hub.device(&h).unwrap().battery.left, Some(82));
         assert!(hub.apply(Action::Level(c, 0, 101)).is_err());
+    }
+    #[test]
+    fn xm5_uses_single_cell_and_reads_back_the_selected_modes() {
+        let mut hub = DeviceManager::new(true).unwrap();
+        let id = DeviceId("mock-xm5".into());
+        for (level, mode, preset) in [
+            (60, Mode::Transparency, Equalizer::Bass),
+            (61, Mode::Off, Equalizer::Treble),
+            (62, Mode::On, Equalizer::Default),
+        ] {
+            hub.apply(Action::Level(id.clone(), 0, level)).unwrap();
+            hub.apply(Action::Request(id.clone(), Command::Anc(mode)))
+                .unwrap();
+            hub.apply(Action::Request(id.clone(), Command::Eq(preset)))
+                .unwrap();
+            hub.apply(Action::Refresh).unwrap();
+            let device = hub.device(&id).unwrap();
+            assert_eq!(device.battery.device, Some(level));
+            assert_eq!(device.battery.left, None);
+            assert_eq!((device.anc, device.eq), (Some(mode), Some(preset)));
+        }
+        assert!(hub.apply(Action::Level(id, 1, 42)).is_err());
     }
     #[test]
     fn watch_reauthenticates_and_drops_commands_when_offline() {

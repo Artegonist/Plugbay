@@ -4,14 +4,14 @@ use crate::{
     settings::Settings,
     theme::{Mode, Theme},
 };
-use chrono::{Datelike, Local};
+use chrono::Local;
 use iced::{
     Alignment::Center,
     Color, Element, Font,
     Length::{Fill, FillPortion},
-    Size, Subscription, Task, Theme as IcedTheme,
+    Point, Size, Subscription, Task, Theme as IcedTheme,
     font::Weight,
-    keyboard,
+    keyboard, mouse,
     widget::{button, column, container, row, scrollable, space, text, text_input},
     window,
 };
@@ -33,8 +33,11 @@ macro_rules! icon {
 }
 mod widgets;
 use widgets::*;
+mod actions;
+mod model;
 mod pages;
 mod visuals;
+use actions::Pending;
 use visuals::{Finish, Visuals};
 type View = Element<'static, Message>;
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,7 +51,16 @@ enum Page {
 }
 #[derive(Debug, Clone)]
 enum Message {
-    Loaded(Result<iced_runtime::image::Allocation, iced_runtime::image::Error>),
+    Grab(Point),
+    Drag(Point),
+    Release,
+    ResetView(DeviceId),
+    Software,
+    Completed(u64, Action, Option<String>),
+    Preview(DeviceId, usize, u8),
+    CommitLevel,
+    #[cfg(feature = "capture")]
+    Capture(capture::Step),
     Frame(iced::time::Instant),
     Finish(DeviceId, Finish),
     Motion,
@@ -73,6 +85,12 @@ enum Message {
 }
 struct App {
     visuals: Visuals,
+    pending: Pending,
+    settings: Settings,
+    #[cfg(feature = "capture")]
+    poster: Option<Color>,
+    preview: Option<(DeviceId, usize, u8)>,
+    parent: Page,
     hub: Controller,
     state: Snapshot,
     demo: bool,
@@ -107,6 +125,12 @@ pub fn run(demo: bool) -> Result<(), String> {
         .default_font(Font::with_name(INTER))
         .window(window::Settings {
             size: Size::new(WIDTH, HEIGHT),
+            #[cfg(target_os = "macos")]
+            platform_specific: window::settings::PlatformSpecific {
+                title_hidden: true,
+                titlebar_transparent: true,
+                fullsize_content_view: true,
+            },
             min_size: Some(Size::new(640., 520.)),
             ..Default::default()
         })
@@ -133,6 +157,10 @@ fn transport(d: &DeviceState) -> &'static str {
     match d.model {
         Model::CmfWatch2Pro => "BLE  ·  GATT FFF0",
         Model::CmfBuds2Pro => "RFCOMM  ·  SDP B172",
+        Model::SonyXm5 => "RFCOMM  ·  Sony MDR v2",
+        Model::NothingEar2 => "RFCOMM  ·  SDP B155",
+        Model::NothingEarA => "RFCOMM  ·  SDP B162",
+        Model::NothingEar2024 => "RFCOMM  ·  SDP B171",
         _ => "RFCOMM  ·  Канал 16",
     }
 }
@@ -142,48 +170,33 @@ fn when(t: u64) -> String {
         |d| d.with_timezone(&Local).format("%H:%M").to_string(),
     )
 }
-fn day() -> String {
-    let t = Local::now();
-    let name = [
-        "Понедельник",
-        "Вторник",
-        "Среда",
-        "Четверг",
-        "Пятница",
-        "Суббота",
-        "Воскресенье",
-    ][t.weekday().num_days_from_monday() as usize];
-    let month = [
-        "января",
-        "февраля",
-        "марта",
-        "апреля",
-        "мая",
-        "июня",
-        "июля",
-        "августа",
-        "сентября",
-        "октября",
-        "ноября",
-        "декабря",
-    ][t.month0() as usize];
-    format!("{name}, {} {month}", t.day())
-}
+#[cfg(feature = "capture")]
+mod capture;
 impl App {
     fn new(demo: bool) -> (Self, Task<Message>) {
-        let theme = Theme::load().unwrap_or_else(|e| {
+        let mut theme = Theme::load().unwrap_or_else(|e| {
             eprintln!("plugbay: {e}");
             Theme::default()
         });
-        let demo = Settings::load()
-            .unwrap_or_else(|error| {
-                eprintln!("plugbay: {error}");
-                Settings::default()
-            })
-            .emulator_enabled(demo);
+        let settings = Settings::load().unwrap_or_else(|error| {
+            eprintln!("plugbay: {error}");
+            Settings::default()
+        });
+        let demo = settings.emulator_enabled(demo);
+        if let Some(mode) = settings.theme {
+            theme.mode = mode;
+        }
+        let mut visuals = Visuals::default();
+        visuals.enabled = !settings.reduce_motion;
         let hub = Controller::spawn(demo);
         let mut app = Self {
-            visuals: Visuals::default(),
+            visuals,
+            settings,
+            #[cfg(feature = "capture")]
+            poster: None,
+            pending: Pending::default(),
+            preview: None,
+            parent: Page::Overview,
             state: hub.store.snapshot(),
             hub,
             demo,
@@ -195,10 +208,12 @@ impl App {
             selected: None,
             query: String::new(),
             filter: 0,
-            poll: true,
+            poll: !settings.disable_polling,
             notice: None,
         };
-        let task = Task::batch([app.listen(), app.visuals.preload()]);
+        let task = app.listen();
+        #[cfg(feature = "capture")]
+        let task = Task::batch([task, capture::start()]);
         (app, task)
     }
     fn listen(&mut self) -> Task<Message> {
@@ -233,18 +248,35 @@ impl App {
             subscriptions.push(iced::time::every(Duration::from_secs(30)).map(|_| Message::Refresh))
         }
         if self.visuals.playing() {
-            subscriptions.push(iced::time::every(Duration::from_millis(16)).map(Message::Frame));
+            subscriptions.push(window::frames().map(Message::Frame));
+        }
+        if self.visuals.drag.is_some() {
+            subscriptions.push(iced::event::listen_raw(|e, _, _| match e {
+                iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::Drag(position))
+                }
+                iced::Event::Mouse(
+                    mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorLeft,
+                )
+                | iced::Event::Window(window::Event::Unfocused) => Some(Message::Release),
+                _ => None,
+            }));
         }
         Subscription::batch(subscriptions)
     }
     fn navigate(&mut self, page: Page) {
+        if !matches!(self.page, Page::Details | Page::Add)
+            && matches!(page, Page::Details | Page::Add)
+        {
+            self.parent = self.page;
+        }
         self.visuals.stop();
+        self.preview = None;
         if page == Page::Details
             && let Some(d) = self.current()
-            && d.model == Model::HuaweiFreeBuds5i
             && connected(d)
         {
-            self.visuals.case_motion(d.id.clone());
+            self.visuals.connection(d.id.clone(), true);
         }
         self.page = page;
         self.filter = 0;
@@ -253,15 +285,40 @@ impl App {
     }
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Loaded(Ok(texture)) => self.visuals.textures.push(texture),
-            Message::Loaded(Err(error)) => eprintln!("plugbay: {error}"),
+            #[cfg(feature = "capture")]
+            Message::Capture(step) => return self.capture(step),
+            Message::Grab(pos) => self.visuals.grab(pos),
+            Message::Drag(pos) => self.visuals.turn(pos),
+            Message::Release => self.visuals.drag = None,
+            Message::ResetView(id) => self.visuals.reset(id),
+            Message::Software => {
+                self.visuals.software = true;
+                self.visuals.stop();
+            }
+            Message::Preview(id, index, level) => self.preview = Some((id, index, level)),
+            Message::CommitLevel => {
+                if let Some((id, index, level)) = self.preview.take() {
+                    return self.update(Message::Do(Action::Level(id, index, level)));
+                }
+            }
+            Message::Completed(g, action, failure) => {
+                if g == self.generation {
+                    self.pending.complete(&action);
+                    if failure.is_some() && self.state.error.is_none() {
+                        self.notice = failure;
+                    }
+                    return self.update(Message::Changed(g));
+                }
+            }
             Message::Frame(at) => self.visuals.tick(at),
             Message::Finish(id, finish) => self.visuals.choose(id, finish),
             Message::Motion => {
                 self.visuals.enabled = !self.visuals.enabled;
+                self.settings.reduce_motion = !self.visuals.enabled;
+                self.save_settings();
                 self.visuals.stop();
             }
-            Message::Replay(id) => self.visuals.case_motion(id),
+            Message::Replay(id) => self.visuals.replay(id),
             Message::Sync(id) => {
                 return self.update(Message::Do(Action::Request(id, plugbay_bt::clock())));
             }
@@ -271,20 +328,28 @@ impl App {
                     Command::Notify(now() as u32),
                 )));
             }
-            Message::Theme => self.theme.toggle(),
+            Message::Theme => {
+                self.theme.toggle();
+                self.settings.theme = Some(self.theme.mode);
+                self.save_settings();
+            }
             Message::Sidebar => self.collapsed = !self.collapsed,
             Message::Go(page) => self.navigate(page),
             Message::Filter(i) => self.filter = i,
             Message::Select(id) => {
+                if self.page == Page::Details && self.selected.as_ref() == Some(&id) {
+                    return Task::none();
+                }
                 self.selected = Some(id);
                 self.navigate(Page::Details)
             }
             Message::Back => self.navigate(if matches!(self.page, Page::Details | Page::Add) {
-                Page::Devices
+                self.parent
             } else {
                 Page::Overview
             }),
             Message::Search(s) => {
+                self.visuals.stop();
                 self.query = s;
                 self.filter = 0;
                 self.page = Page::Devices
@@ -295,22 +360,35 @@ impl App {
             }
             Message::Width(w) => self.width = w,
             Message::Demo => {
+                if !self.demo && self.pending.any() {
+                    self.notice = Some("Дождитесь завершения операции Bluetooth".into());
+                    return Task::none();
+                }
                 let demo = !self.demo;
-                if let Err(error) = Settings::save_emulator_mode(demo) {
+                let settings = Settings {
+                    emulator_mode: demo,
+                    ..self.settings
+                };
+                if let Err(error) = settings.save() {
                     self.notice = Some(format!("Не удалось сохранить режим эмулятора: {error}"));
                     return Task::none();
                 }
+                self.pending = Pending::default();
                 self.generation += 1;
                 self.selected = None;
+                self.visuals.clear_finishes();
                 self.navigate(Page::Overview);
+                self.settings = settings;
                 self.demo = demo;
                 self.hub = Controller::spawn(demo);
                 return self.listen();
             }
             Message::ResetDemo => {
                 if self.demo {
+                    self.pending = Pending::default();
                     self.generation += 1;
                     self.selected = None;
+                    self.visuals.clear_finishes();
                     self.navigate(Page::Overview);
                     self.hub = Controller::spawn(true);
                     return self.listen();
@@ -320,20 +398,25 @@ impl App {
                 if g == self.generation {
                     let next = self.hub.store.snapshot();
                     for d in &next.devices {
-                        if d.model == Model::HuaweiFreeBuds5i
+                        if matches!(self.page, Page::Overview | Page::Details)
+                            && self.current().is_some_and(|current| current.id == d.id)
                             && self
                                 .state
                                 .devices
                                 .iter()
                                 .any(|old| old.id == d.id && connected(old) != connected(d))
                         {
-                            self.visuals.case_motion(d.id.clone());
+                            self.visuals.connection(d.id.clone(), connected(d));
                         }
                     }
                     self.state = next;
                 }
             }
-            Message::Poll => self.poll = !self.poll,
+            Message::Poll => {
+                self.poll = !self.poll;
+                self.settings.disable_polling = !self.poll;
+                self.save_settings();
+            }
             Message::Refresh => {
                 if !self.state.scanning
                     && !self
@@ -343,26 +426,59 @@ impl App {
                         .any(|d| d.connection == Connection::Connecting)
                     && self.state.devices.iter().any(connected)
                 {
-                    let _ = self.hub.send(Action::Refresh);
+                    return self.update(Message::Do(Action::Refresh));
                 }
             }
             Message::Do(action) => {
-                self.notice = self.hub.send(action).err().map(|error| {
-                    if error.kind() == std::io::ErrorKind::WouldBlock {
-                        "Очередь команд заполнена. Повторите действие".into()
-                    } else {
-                        "Обработчик Bluetooth остановлен. Перезапустите приложение".into()
+                if self.pending.blocks(&action) {
+                    return Task::none();
+                }
+                let generation = self.generation;
+                match self.hub.send(action.clone()) {
+                    Ok(done) => {
+                        self.notice = None;
+                        self.pending.begin(&action);
+                        return Task::perform(
+                            async move {
+                                let failure = match done.await {
+                                    Ok(Ok(())) => None,
+                                    Ok(Err(err)) => Some(err.message()),
+                                    Err(_) => Some(
+                                        "Обработчик Bluetooth остановлен. Перезапустите Plugbay"
+                                            .into(),
+                                    ),
+                                };
+                                tokio::time::sleep(Duration::from_millis(360)).await;
+                                (action, failure)
+                            },
+                            move |(a, failure)| Message::Completed(generation, a, failure),
+                        );
                     }
-                });
+                    Err(error) => {
+                        self.notice = Some(
+                            if error.kind() == std::io::ErrorKind::WouldBlock {
+                                "Очередь команд заполнена. Повторите действие"
+                            } else {
+                                "Обработчик Bluetooth остановлен. Перезапустите приложение"
+                            }
+                            .into(),
+                        )
+                    }
+                }
             }
         }
         Task::none()
     }
+    fn save_settings(&mut self) {
+        if let Err(error) = self.settings.save() {
+            self.notice = Some(format!("Не удалось сохранить настройки: {error}"));
+        }
+    }
     fn compact(&self) -> bool {
-        self.collapsed || self.width < 1110.
+        self.collapsed || self.width < 960.
     }
     fn narrow(&self) -> bool {
-        self.width < 940.
+        self.width < 820.
     }
     fn current(&self) -> Option<&DeviceState> {
         self.state
@@ -372,6 +488,15 @@ impl App {
             .or_else(|| self.state.devices.first())
     }
     fn view(&self) -> Element<'_, Message> {
+        #[cfg(feature = "capture")]
+        if let Some(bg) = self.poster
+            && let Some(device) = self.current()
+        {
+            return container(self.visuals.art(device, 500., false))
+                .center(Fill)
+                .style(move |_| container::Style::default().background(bg))
+                .into();
+        }
         let p = self.theme.palette();
         let mut body = column![].spacing(16).padding(24).width(Fill);
         if let Some(error) = self.notice.as_ref().or(self.state.error.as_ref()) {
@@ -389,9 +514,20 @@ impl App {
             Page::Settings => self.settings(p),
             Page::Add => self.add(p),
         });
-        let main = column![self.toolbar(p), scrollable(body).height(Fill).width(Fill)]
-            .width(Fill)
-            .height(Fill);
+        let main = column![
+            self.toolbar(p),
+            scrollable(body)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(5)
+                        .scroller_width(5)
+                        .margin(2)
+                ))
+                .height(Fill)
+                .width(Fill)
+        ]
+        .width(Fill)
+        .height(Fill);
         container(row![self.sidebar(p), main])
             .width(Fill)
             .height(Fill)
@@ -400,191 +536,221 @@ impl App {
     }
     fn sidebar(&self, p: Palette) -> View {
         let compact = self.compact();
-        let width = if compact { COLLAPSED } else { SIDEBAR };
-        let logo = row![typeface_logo(p), dot(p.primary, 8.)]
-            .spacing(8)
-            .align_y(Center);
         let mut nav = column![]
-            .spacing(5)
-            .padding([16, 12])
-            .width(width)
-            .height(Fill);
-        if self.width >= 1110. {
+            .spacing(3)
+            .padding([0, 10])
+            .height(Fill)
+            .width(if compact { COLLAPSED } else { SIDEBAR });
+        let mut top = row![space().width(Fill)].align_y(Center);
+        if !compact {
+            top = top.push(flat(
+                p,
+                glyph(icon!("sidebar"), 20., p.secondary),
+                Message::Sidebar,
+            ));
+        }
+        nav = nav.push(container(top).center_y(56).padding([0, 4]));
+        if !compact {
+            nav = nav.push(container(bold("Plugbay", 19, p.text)).padding([9, 10]));
+        }
+        let entry = |data, color, caption: &str, active, msg| {
+            let mut content = row![glyph(data, 19., if active { p.on_primary } else { color })]
+                .spacing(9)
+                .align_y(Center);
+            if !compact {
+                content =
+                    content.push(txt(caption, 14, if active { p.on_primary } else { p.text }));
+            }
+            let button = press(
+                p,
+                content,
+                if active {
+                    p.primary
+                } else {
+                    Color::TRANSPARENT
+                },
+                msg,
+            )
+            .padding([8, if compact { 12 } else { 10 }])
+            .width(Fill);
+            if compact {
+                iced::widget::tooltip(
+                    button,
+                    chip(txt(caption, 12, p.text), p.action, 5.).padding(6),
+                    iced::widget::tooltip::Position::Right,
+                )
+                .into()
+            } else {
+                View::from(button)
+            }
+        };
+        for (page, data, name) in [
+            (Page::Overview, icon!("overview"), "Обзор"),
+            (Page::Devices, icon!("devices"), "Устройства"),
+            (Page::Activity, icon!("activity"), "Активность"),
+        ] {
+            nav = nav.push(entry(
+                data,
+                p.accent,
+                name,
+                self.page == page,
+                Message::Go(page),
+            ));
+        }
+        if !self.state.devices.is_empty() {
+            nav = nav.push(space().height(14));
+            if !compact {
+                nav = nav.push(container(bold("Мои устройства", 12, p.muted)).padding([6, 10]));
+            }
+            let mut list = column![].spacing(3);
+            for d in &self.state.devices {
+                let title = d.name.trim_start_matches("HUAWEI ");
+                let icon = match d.model {
+                    Model::CmfWatch2Pro => icon!("watch"),
+                    Model::SonyXm5 => icon!("headset"),
+                    _ => icon!("buds"),
+                };
+                list = list.push(entry(
+                    icon,
+                    if connected(d) { p.secondary } else { p.muted },
+                    title,
+                    self.page == Page::Details && self.selected.as_ref() == Some(&d.id),
+                    select(d),
+                ));
+            }
             nav = nav.push(
-                container(flat(
+                scrollable(list)
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new().width(3).scroller_width(3),
+                    ))
+                    .width(Fill)
+                    .height(Fill),
+            );
+        } else {
+            nav = nav.push(space().height(Fill));
+        }
+        nav = nav
+            .push(entry(
+                icon!("settings"),
+                p.secondary,
+                "Настройки",
+                self.page == Page::Settings,
+                Message::Go(Page::Settings),
+            ))
+            .push(space().height(6))
+            .push(rule(p));
+        let mut status = row![glyph(icon!("bt"), 19., p.accent)]
+            .align_y(Center)
+            .spacing(9);
+        if !compact {
+            status = status.push(txt(
+                if self.demo {
+                    "Эмулятор"
+                } else {
+                    "Bluetooth"
+                },
+                13,
+                p.secondary,
+            ));
+        }
+        nav = nav
+            .push(
+                press(p, status, Color::TRANSPARENT, Message::Go(Page::Settings))
+                    .width(Fill)
+                    .padding([11, 12]),
+            )
+            .push(space().height(6));
+        row![
+            container(nav).style(move |_| container::Style::default().background(p.sidebar)),
+            chip(space(), p.border, 0.).width(1).height(Fill)
+        ]
+        .into()
+    }
+    fn toolbar(&self, p: Palette) -> View {
+        let mut bar = row![].align_y(Center).spacing(10);
+        if self.compact() {
+            if cfg!(target_os = "macos") {
+                bar = bar.push(space().width(10));
+            }
+            if self.width >= 960. {
+                bar = bar.push(flat(
                     p,
                     glyph(icon!("sidebar"), 20., p.secondary),
                     Message::Sidebar,
-                ))
-                .align_right(Fill)
-                .padding([0, 8]),
-            )
+                ));
+            }
         }
-        if !compact {
-            nav = nav.push(
-                container(column![logo, bold("МАСТЕР УСТРОЙСТВ", 10, p.muted)].spacing(4)).padding(
-                    iced::Padding {
-                        top: 34.,
-                        bottom: 20.,
-                        left: 12.,
-                        right: 0.,
+        if matches!(self.page, Page::Details | Page::Add) {
+            bar = bar.push(flat(
+                p,
+                glyph(icon!("back"), 20., p.secondary),
+                Message::Back,
+            ));
+        }
+        let title = match self.page {
+            Page::Overview => "Обзор",
+            Page::Devices => "Устройства",
+            Page::Activity => "Активность",
+            Page::Settings => "Настройки",
+            Page::Add => "Добавить устройство",
+            Page::Details => "Устройство",
+        };
+        bar = bar.push(bold(title, 17, p.text)).push(space().width(Fill));
+        if self.demo && self.compact() && !self.narrow() {
+            bar = bar.push(txt("Эмулятор", 12, p.muted));
+        }
+        let search = text_input("Поиск устройств", &self.query)
+            .id("search")
+            .size(13)
+            .padding([5, 2])
+            .width(Fill)
+            .on_input(Message::Search)
+            .style(move |_, status| text_input::Style {
+                background: Color::TRANSPARENT.into(),
+                border: iced::Border::default().rounded(4.).width(1.).color(
+                    if matches!(status, text_input::Status::Focused { .. }) {
+                        p.accent
+                    } else {
+                        Color::TRANSPARENT
                     },
                 ),
-            )
-        } else {
-            nav = nav.push(container(dot(p.primary, 9.)).center_x(Fill).center_y(48))
-        }
-        for (page, icon, name, ink) in [
-            (Page::Overview, icon!("overview"), "Обзор", p.blue),
-            (Page::Devices, icon!("devices"), "Устройства", p.accent),
-            (Page::Activity, icon!("activity"), "Активность", p.mint),
-            (Page::Settings, icon!("settings"), "Настройки", p.nearby),
-        ] {
-            let active = self.page == page
-                || page == Page::Devices && matches!(self.page, Page::Add | Page::Details);
-            let mut item = row![glyph(icon, 20., ink)].align_y(Center).spacing(12);
-            if !compact {
-                item = item.push(if active {
-                    bold(name, 14, p.text)
+                icon: p.muted,
+                placeholder: p.muted,
+                value: p.text,
+                selection: fade(p.accent, 0.32),
+            });
+        let mut field = row![glyph(icon!("search"), 15., p.muted), search]
+            .spacing(5)
+            .align_y(Center);
+        if self.query.is_empty() {
+            field = field.push(txt(
+                if cfg!(target_os = "macos") {
+                    "⌘K"
                 } else {
-                    txt(name, 14, p.secondary)
-                });
-                if page == Page::Devices {
-                    item = item.push(space().width(Fill)).push(digits(
-                        self.state.devices.len().to_string(),
-                        12,
-                        p.muted,
-                    ));
-                }
-            }
-            nav = nav.push(
-                press(
-                    p,
-                    item,
-                    if active { p.action } else { Color::TRANSPARENT },
-                    Message::Go(page),
-                )
-                .width(Fill)
-                .padding([10, 12]),
-            );
-        }
-        let mut status = row![glyph(icon!("bt"), 20., p.blue)]
-            .align_y(Center)
-            .spacing(10);
-        if !compact {
-            status = status.push(
-                column![
-                    txt(
-                        if self.demo {
-                            "Эмулятор активен"
-                        } else {
-                            "Bluetooth"
-                        },
-                        13,
-                        p.secondary
-                    ),
-                    txt(
-                        if self.demo {
-                            "Виртуальные устройства"
-                        } else {
-                            PLATFORM
-                        },
-                        11,
-                        p.muted
-                    )
-                ]
-                .spacing(4),
-            )
-        }
-        nav = nav
-            .push(space().height(Fill))
-            .push(chip(space(), p.border, 0.).width(Fill).height(1))
-            .push(
-                press(p, status, Color::TRANSPARENT, Message::Go(Page::Settings))
-                    .padding([10, 12])
-                    .width(Fill),
-            );
-        container(nav)
-            .style(move |_| container::Style::default().background(p.sidebar))
-            .into()
-    }
-    fn toolbar(&self, p: Palette) -> View {
-        let mut bar = row![].spacing(12).align_y(Center);
-        if !self.narrow() {
-            bar = bar.push(txt(day(), 13, p.secondary))
-        }
-        let search = text_input(
-            if cfg!(target_os = "macos") {
-                "Поиск                 ⌘K"
-            } else {
-                "Поиск            Ctrl K"
-            },
-            &self.query,
-        )
-        .id("search")
-        .size(13)
-        .padding([8, 12])
-        .width(172)
-        .on_input(Message::Search)
-        .style(move |_, status| text_input::Style {
-            background: p.surface.into(),
-            border: border(
-                if matches!(status, text_input::Status::Focused { .. }) {
-                    p.accent
-                } else {
-                    p.border
+                    "Ctrl K"
                 },
-                20.,
-            ),
-            icon: p.muted,
-            placeholder: p.muted,
-            value: p.text,
-            selection: p.track,
-        });
-        bar = bar
-            .push(space().width(Fill))
-            .push(search)
-            .push(if self.demo {
-                chip(
-                    row![dot(p.nearby, 7.), bold("ЭМУЛЯТОР", 12, p.text)]
-                        .spacing(8)
-                        .align_y(Center),
-                    fade(p.nearby, 0.12),
-                    18.,
-                )
-                .padding([9, 12])
-                .into()
-            } else {
-                pill(
-                    p,
-                    icon!("bt"),
-                    "Bluetooth",
-                    false,
-                    Message::Go(Page::Settings),
-                )
-            })
-            .push(pill(
+                11,
+                p.muted,
+            ));
+        } else {
+            field = field.push(flat(
                 p,
-                icon!("plus"),
-                "Добавить",
-                true,
+                glyph(icon!("clear"), 14., p.secondary),
+                Message::Search(String::new()),
+            ));
+        }
+        bar = bar.push(chip(field, p.well, 8.).width(208).padding([1, 8]));
+        if self.page != Page::Add {
+            bar = bar.push(flat(
+                p,
+                glyph(icon!("plus"), 20., p.text),
                 Message::Go(Page::Add),
             ));
-        container(bar)
-            .center_y(64)
-            .padding([0, 24])
-            .width(Fill)
-            .style(move |_| container::Style::default().background(p.sidebar))
-            .into()
-    }
-}
-fn typeface_logo(p: Palette) -> View {
-    text("plugbay")
-        .size(26)
-        .font(Font {
-            weight: Weight::Bold,
-            ..Font::with_name(INTER)
-        })
-        .color(p.text)
+        }
+        column![
+            container(bar).center_y(56).padding([0, 20]).width(Fill),
+            rule(p)
+        ]
         .into()
+    }
 }

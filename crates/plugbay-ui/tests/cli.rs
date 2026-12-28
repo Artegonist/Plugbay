@@ -23,7 +23,7 @@ fn json(args: &[&str]) -> Value {
 fn status_is_one_waybar_record() {
     let status = json(&["--mock", "status", "--json"]);
     assert_eq!(status["mock"], true);
-    assert_eq!(status["devices"].as_array().unwrap().len(), 3);
+    assert_eq!(status["devices"].as_array().unwrap().len(), 7);
     assert_eq!(status["text"], "Demo 82%");
     assert!(
         status["tooltip"]
@@ -33,6 +33,7 @@ fn status_is_one_waybar_record() {
     );
     assert_eq!(status["devices"][0]["battery"]["case"], 64);
     assert_eq!(status["devices"][2]["battery"]["case"], 94);
+    assert_eq!(status["devices"][3]["battery"]["device"], 86);
     assert!(status["devices"][1]["battery"]["case"].is_null());
 }
 
@@ -42,6 +43,16 @@ fn all_anc_modes_and_invalid_input() {
         assert_eq!(json(&["anc", mode, "--mock"])["devices"][0]["anc"], mode);
     }
     assert!(!cli(&["--mock", "anc", "invalid"]).status.success());
+    let state = json(&["--mock", "anc", "off", "--device", "mock-ear-a"]);
+    assert_eq!(state["devices"][5]["anc"], "off");
+    assert_eq!(state["devices"][0]["anc"], "on");
+    for id in ["mock-watch", "unknown"] {
+        assert!(
+            !cli(&["--mock", "anc", "off", "--device", id])
+                .status
+                .success()
+        );
+    }
 }
 
 #[test]

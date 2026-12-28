@@ -4,6 +4,9 @@ pub enum DeviceModel {
     HuaweiFreeBuds5i,
     CmfBuds2Pro,
     CmfWatch2Pro,
+    NothingEar2,
+    NothingEarA,
+    NothingEar2024,
     BatteryService,
     SonyXm4,
     SonyXm5,
@@ -20,6 +23,9 @@ impl DeviceModel {
             HuaweiFreeBuds5i => "HUAWEI FreeBuds 5i",
             CmfBuds2Pro => "CMF Buds Pro 2",
             CmfWatch2Pro => "CMF Watch Pro 2",
+            NothingEar2 => "Nothing Ear (2)",
+            NothingEarA => "Nothing Ear (a)",
+            NothingEar2024 => "Nothing Ear",
             BatteryService => "BLE Battery Service",
             SonyXm4 => "Sony WH-1000XM4",
             SonyXm5 => "Sony WH-1000XM5",
@@ -45,6 +51,12 @@ pub enum Equalizer {
     Default,
     Bass,
     Treble,
+    Dirac,
+    Rock,
+    Electronic,
+    Pop,
+    Vocals,
+    Classical,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {

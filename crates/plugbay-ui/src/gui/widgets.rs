@@ -1,16 +1,12 @@
 use super::*;
-use iced::widget::column;
 use iced::widget::{slider, svg, toggler};
-use iced::{Border, Degrees, Shadow, Vector, gradient};
+use iced::{Border, Shadow, Vector};
 
 pub(super) fn txt(s: impl Into<String>, size: u16, ink: Color) -> View {
     typeface(s, size, ink, Weight::Normal, INTER)
 }
 pub(super) fn bold(s: impl Into<String>, size: u16, ink: Color) -> View {
     typeface(s, size, ink, Weight::Semibold, INTER)
-}
-pub(super) fn digits(s: impl Into<String>, size: u16, ink: Color) -> View {
-    typeface(s, size, ink, Weight::Medium, MONO)
 }
 fn typeface(
     s: impl Into<String>,
@@ -50,29 +46,11 @@ pub(super) fn panel(
     content: impl Into<View>,
 ) -> container::Container<'static, Message> {
     container(content)
-        .padding(20)
         .width(Fill)
+        .padding(16)
         .style(move |_| container::Style {
             background: Some(p.surface.into()),
-            border: border(p.border, 16.),
-            shadow: Shadow {
-                color: fade(Color::BLACK, 0.045),
-                offset: Vector::new(0., 3.),
-                blur_radius: 10.,
-            },
-            ..Default::default()
-        })
-}
-pub(super) fn hero(p: Palette, content: impl Into<View>) -> container::Container<'static, Message> {
-    let gradient = gradient::Linear::new(Degrees(110.))
-        .add_stop(0., p.hero)
-        .add_stop(0.55, p.surface);
-    container(content)
-        .width(Fill)
-        .padding(20)
-        .style(move |_| container::Style {
-            background: Some(gradient.into()),
-            border: border(p.border, 20.),
+            border: border(p.border, 12.),
             ..Default::default()
         })
 }
@@ -83,174 +61,160 @@ pub(super) fn chip(
 ) -> container::Container<'static, Message> {
     container(content).style(move |_| container::Style {
         background: Some(bg.into()),
-        border: border(Color::TRANSPARENT, radius),
+        border: Border::default().rounded(radius),
         ..Default::default()
     })
 }
-pub(super) fn dot(color: Color, n: f32) -> View {
-    chip(space(), color, n).width(n).height(n).into()
+pub(super) fn rule(p: Palette) -> View {
+    chip(space(), p.border, 0.).width(Fill).height(1).into()
 }
-pub(super) fn tile(data: &'static [u8], color: Color) -> View {
-    chip(glyph(data, 19., color), fade(color, 0.1), 10.)
-        .center(36)
-        .into()
+pub(super) fn dot(ink: Color, size: f32) -> View {
+    chip(space(), ink, size).width(size).height(size).into()
 }
 pub(super) fn press(
     p: Palette,
     child: impl Into<View>,
     bg: Color,
-    message: Message,
+    message: impl Into<Option<Message>>,
 ) -> button::Button<'static, Message> {
     button(child)
-        .padding([7, 13])
-        .on_press(message)
-        .style(move |_, status| {
-            let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            let base = if bg == p.primary {
-                if hover { bg.scale_alpha(0.85) } else { bg }
-            } else if hover {
-                p.track.scale_alpha(0.48)
-            } else {
-                bg
+        .padding([6, 12])
+        .on_press_maybe(message.into())
+        .style(move |_, s| {
+            let elevated = bg == p.action || bg == p.selection;
+            let color = match s {
+                button::Status::Hovered if bg == Color::TRANSPARENT => fade(p.text, 0.06),
+                button::Status::Pressed if bg == Color::TRANSPARENT => fade(p.text, 0.12),
+                button::Status::Pressed => bg.scale_alpha(0.67),
+                button::Status::Hovered if bg == p.primary => bg.scale_alpha(0.88),
+                button::Status::Hovered if elevated => p.hover,
+                _ => bg,
             };
             button::Style {
-                background: Some(base.into()),
+                background: Some(color.into()),
                 text_color: p.text,
-                border: border(
-                    if hover {
-                        fade(p.muted, 0.38)
-                    } else if bg == p.action {
-                        p.border
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    24.,
-                ),
+                border: Border::default().rounded(7.),
+                shadow: if elevated {
+                    Shadow {
+                        color: fade(Color::BLACK, 0.16),
+                        offset: Vector::new(0., 1.),
+                        blur_radius: 3.,
+                    }
+                } else {
+                    Shadow::default()
+                },
                 ..Default::default()
             }
         })
 }
-pub(super) fn flat(p: Palette, child: impl Into<View>, message: Message) -> View {
-    press(p, child, Color::TRANSPARENT, message)
-        .padding(4)
-        .into()
+pub(super) fn flat(p: Palette, child: impl Into<View>, msg: Message) -> View {
+    press(p, child, Color::TRANSPARENT, msg).padding(6).into()
 }
-pub(super) fn pill(p: Palette, data: &'static [u8], title: &str, main: bool, msg: Message) -> View {
-    let ink = if main { p.on_primary } else { p.text };
+pub(super) fn control(p: Palette, s: &str, primary: bool, msg: impl Into<Option<Message>>) -> View {
+    let msg = msg.into();
+    let ink = if msg.is_none() {
+        p.muted
+    } else if primary {
+        p.on_primary
+    } else {
+        p.text
+    };
     press(
         p,
-        row![glyph(data, 17., ink), bold(title, 13, ink)]
-            .spacing(7)
-            .align_y(Center),
-        if main { p.primary } else { p.action },
+        txt(s, 13, ink),
+        if primary && msg.is_some() {
+            p.primary
+        } else {
+            p.action
+        },
         msg,
     )
-    .padding([8, 14])
     .into()
 }
-pub(super) fn segments(p: Palette, options: Vec<(&str, bool, Message)>) -> View {
+pub(super) fn segments(p: Palette, options: Vec<(&str, bool, Message)>, busy: bool) -> View {
     let mut bar = row![].spacing(2);
     for (name, selected, msg) in options {
-        let bg = if selected {
-            p.selection
+        let ink = if selected {
+            p.text
+        } else if busy {
+            p.muted
         } else {
-            Color::TRANSPARENT
+            p.secondary
         };
-        let child = container(bold(name, 12, if selected { p.text } else { p.secondary }))
-            .center_x(Fill)
-            .center_y(29);
-        bar = bar.push(press(p, child, bg, msg).width(Fill).padding(0));
-    }
-    container(bar)
-        .width(Fill)
-        .padding(3)
-        .style(move |_| container::Style {
-            background: Some(p.well.into()),
-            border: border(p.border, 20.),
-            ..Default::default()
+        let child = container(if selected {
+            bold(name, 12, ink)
+        } else {
+            txt(name, 12, ink)
         })
-        .into()
-}
-pub(super) fn anc(p: Palette, d: &DeviceState, short: bool) -> View {
-    segments(
-        p,
-        [
-            ("ANC", Noise::On),
-            (
-                if short {
-                    "Прозр."
+        .center_x(Fill)
+        .center_y(26);
+        bar = bar.push(
+            press(
+                p,
+                child,
+                if selected {
+                    p.selection
                 } else {
-                    "Прозрачность"
+                    Color::TRANSPARENT
                 },
-                Noise::Transparency,
-            ),
-            ("Выкл", Noise::Off),
-        ]
-        .into_iter()
-        .map(|(s, n)| (s, d.anc == Some(n), cmd(d, Command::Anc(n))))
-        .collect(),
-    )
+                (!selected && !busy).then_some(msg),
+            )
+            .width(Fill)
+            .padding(0),
+        );
+    }
+    chip(bar, p.well, 8.).padding(2).width(Fill).into()
 }
 pub(super) fn badge(p: Palette, d: &DeviceState) -> View {
     let (ink, label) = match d.connection {
         Connection::Connecting => (p.nearby, "Подключение…"),
-        Connection::Connected => (p.online, "Подключены"),
+        Connection::Connected => (p.highlight, "Подключены"),
         Connection::Nearby => (p.nearby, "Рядом"),
         Connection::Disconnected => (p.muted, "Отключены"),
     };
-    chip(
-        row![dot(ink, 6.), txt(label, 12, ink)]
-            .align_y(Center)
-            .spacing(5),
-        fade(ink, 0.1),
-        16.,
-    )
-    .padding([4, 9])
-    .into()
+    row![dot(ink, 7.), txt(label, 13, p.secondary)]
+        .spacing(7)
+        .align_y(Center)
+        .into()
 }
-pub(super) fn battery(p: Palette, label: &str, value: Option<u8>, n: usize, compact: bool) -> View {
-    let mut bar = row![].spacing(if compact { 3 } else { 4 });
-    let level = value.unwrap_or_default();
-    let ink = if level <= 20 { p.low } else { p.highlight };
-    for i in 0..n {
-        let filled = i * 100 < n * usize::from(level);
-        bar = bar.push(
-            chip(space(), if filled { ink } else { p.track }, 5.)
-                .height(if compact { 5 } else { 7 })
-                .width(Fill),
-        )
-    }
-    column![
+pub(super) fn charge(p: Palette, level: Option<u8>) -> View {
+    let n = level.unwrap_or(0);
+    let c = if n <= 20 { p.low } else { p.highlight };
+    let bar = chip(space(), c, 2.)
+        .height(8)
+        .width(22. * f32::from(n) / 100.);
+    let body = container(bar)
+        .padding(2)
+        .width(26)
+        .height(12)
+        .style(move |_| container::Style::default().border(border(fade(p.secondary, 0.7), 4.)));
+    row![
         row![
-            txt(label, if compact { 12 } else { 13 }, p.secondary),
-            space().width(Fill),
-            digits(percent(value), if compact { 13 } else { 20 }, p.text)
+            body,
+            chip(space(), fade(p.secondary, 0.7), 1.).height(5).width(2)
         ]
+        .spacing(1)
         .align_y(Center),
-        bar
+        txt(percent(level), 13, p.text)
     ]
-    .width(Fill)
-    .spacing(8)
+    .spacing(7)
+    .align_y(Center)
     .into()
 }
-pub(super) fn gauge(p: Palette, d: &DeviceState, index: usize) -> View {
-    let b = &d.battery;
-    let levels = [
-        b.left.or(b.device).unwrap_or(0),
-        b.right.unwrap_or(0),
-        b.case.unwrap_or(0),
-    ];
+pub(super) fn gauge(p: Palette, d: &DeviceState, index: usize, value: Option<u8>) -> View {
     let id = d.id.clone();
-    slider(0..=100, levels[index], move |v| {
-        Message::Do(Action::Level(id.clone(), index, v))
+    slider(0..=100, value.unwrap_or_default(), move |v| {
+        Message::Preview(id.clone(), index, v)
     })
+    .on_release(Message::CommitLevel)
     .style(move |theme, status| {
         let mut s = slider::default(theme, status).with_circular_handle(8.);
-        s.rail.backgrounds = (p.highlight.into(), p.track.into());
-        s.rail.width = 6.;
-        s.rail.border = border(Color::TRANSPARENT, 4.);
-        s.handle.background = p.text.into();
-        s.handle.border_width = 0.;
+        s.rail.backgrounds = (p.primary.into(), p.track.into());
+        s.rail.width = 4.;
+        s.rail.border = Border::default().rounded(2.);
+        s.handle.background = Color::WHITE.into();
+        s.handle.border_width = 0.8;
+        s.handle.border_color = fade(Color::BLACK, 0.23);
         s
     })
     .into()
@@ -258,9 +222,9 @@ pub(super) fn gauge(p: Palette, d: &DeviceState, index: usize) -> View {
 pub(super) fn toggle(p: Palette, on: bool, msg: Message) -> View {
     toggler(on)
         .on_toggle(move |_| msg.clone())
-        .size(21)
+        .size(20)
         .style(move |theme, status| toggler::Style {
-            background: if on { p.highlight } else { p.track }.into(),
+            background: if on { p.primary } else { p.track }.into(),
             foreground: Color::WHITE.into(),
             ..toggler::default(theme, status)
         })

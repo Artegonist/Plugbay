@@ -8,7 +8,7 @@ use objc2_io_bluetooth::{
     BluetoothHCIPowerState, IOBluetoothDevice as Device, IOBluetoothHostController,
     IOBluetoothRFCOMMChannel as Channel, IOBluetoothSDPUUID,
 };
-use plugbay_protocols::{huawei_freebuds, nothing_cmf_buds};
+use plugbay_protocols::huawei_freebuds;
 use std::{
     ffi::c_void,
     sync::mpsc::{Receiver, SyncSender, sync_channel},
@@ -53,7 +53,7 @@ fn pump_run_loop() {
     });
 }
 
-fn cmf_port(device: &Device) -> Result<u8> {
+fn sdp_port(device: &Device, service: u128) -> Result<u8> {
     // SAFETY: performSDPQuery explicitly permits a nil callback target. Wait for the
     // services timestamp to advance, so no callback can outlive a timed-out query.
     unsafe {
@@ -66,12 +66,12 @@ fn cmf_port(device: &Device) -> Result<u8> {
             }
             pump_run_loop();
         }
-        let bytes = nothing_cmf_buds::SERVICE.to_be_bytes();
+        let bytes = service.to_be_bytes();
         let uuid = IOBluetoothSDPUUID::uuidWithBytes_length(bytes.as_ptr().cast(), 16)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "SDP: неверный UUID"))?;
-        let record = device
-            .getServiceRecordForUUID(Some(&uuid))
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "SDP: сервис CMF не найден"))?;
+        let record = device.getServiceRecordForUUID(Some(&uuid)).ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidData, "SDP: сервис управления не найден")
+        })?;
         let mut port = 0;
         check_status("getRFCOMMChannelID", record.getRFCOMMChannelID(&mut port))?;
         if !(1..=30).contains(&port) {
@@ -146,10 +146,10 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
             let delegate: Retained<Delegate> = msg_send![super(delegate), init];
             let device = Device::deviceWithAddressString(Some(&NSString::from_str(&id.0)))
                 .ok_or(ErrorKind::NotFound)?;
-            let port = if m == Model::CmfBuds2Pro {
-                cmf_port(&device)?
-            } else {
+            let port = if m == Model::HuaweiFreeBuds5i {
                 huawei_freebuds::CHANNEL
+            } else {
+                sdp_port(&device, crate::adapter::serial_service(m)?)?
             };
             let mut channel = None;
             let status = device.openRFCOMMChannelSync_withChannelID_delegate(

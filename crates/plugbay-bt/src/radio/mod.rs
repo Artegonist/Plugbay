@@ -1,4 +1,7 @@
-use crate::{DeviceId, Model, Transport};
+use crate::{
+    DeviceId, Model, Transport,
+    adapter::{Found, Frames, RadioAdapter, Scan, identify as model},
+};
 use btleplug::{
     api::{
         Central, CentralState, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
@@ -23,13 +26,6 @@ mod classic;
 #[path = "linux.rs"]
 mod classic;
 pub use classic::PLATFORM;
-
-pub(super) type Found = Vec<(DeviceId, Model)>;
-
-pub(super) struct Scan {
-    pub classic: Result<Found>,
-    pub ble: Result<Found>,
-}
 
 fn ble_error(error: btleplug::Error) -> io::Error {
     use btleplug::Error as BleError;
@@ -74,19 +70,6 @@ fn wait<T>(seconds: u64, work: impl Future<Output = Result<T>>) -> Result<T> {
                 .map_err(|error| io::Error::new(ErrorKind::TimedOut, error))?
         })
 }
-fn model(name: &str) -> Option<Model> {
-    let name = name.to_ascii_lowercase();
-    if name.contains("freebuds 5i") {
-        Some(Model::HuaweiFreeBuds5i)
-    } else if name.contains("cmf buds pro 2") {
-        Some(Model::CmfBuds2Pro)
-    } else if name.contains("cmf watch pro 2") {
-        Some(Model::CmfWatch2Pro)
-    } else {
-        None
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Radio {
     // CoreBluetooth peripherals hold only a weak reference to their manager.
@@ -101,8 +84,9 @@ impl Radio {
         }
         Ok(adapter)
     }
-
-    pub(super) fn scan(&mut self) -> Scan {
+}
+impl RadioAdapter for Radio {
+    fn scan(&mut self) -> Scan {
         let classic = classic::scan();
         let ble = wait(12, async {
             if self.adapter.is_none() {
@@ -140,7 +124,7 @@ impl Radio {
         });
         Scan { classic, ble }
     }
-    pub(super) fn open(&self, id: &DeviceId, model: Model) -> Result<Box<dyn Transport>> {
+    fn open(&mut self, id: &DeviceId, model: Model) -> Result<Box<dyn Transport>> {
         if model == Model::CmfWatch2Pro {
             let peer = self.watches.get(id).ok_or(io::ErrorKind::NotFound)?.clone();
             wait(3, self.powered_adapter())?;
@@ -150,43 +134,6 @@ impl Radio {
     }
 }
 
-/// RFCOMM reads and GATT notifications can split or combine messages.
-struct Frames {
-    model: Model,
-    bytes: Vec<u8>,
-}
-impl Frames {
-    fn new(model: Model) -> Self {
-        Self {
-            model,
-            bytes: Vec::new(),
-        }
-    }
-    fn take(&mut self) -> Result<Option<Vec<u8>>> {
-        let b = &mut self.bytes;
-        check(b.len() <= 16384)?;
-        let (sync, head) = match self.model {
-            Model::CmfWatch2Pro => (0xf5, 11),
-            Model::HuaweiFreeBuds5i => (0x5a, 6),
-            _ => (0x55, 8),
-        };
-        if b.len() < head {
-            return Ok(None);
-        }
-        check(b[0] == sync)?;
-        let len = u16::from_be_bytes([b[1], b[2]]) as usize;
-        let size = match self.model {
-            Model::HuaweiFreeBuds5i => len + 5,
-            Model::CmfWatch2Pro => {
-                let proof = b[3..5] == [255, 255] && b[9..11] == [0, 0x48];
-                len + 11 - if proof { 4 } else { 0 }
-            }
-            _ => usize::from(u16::from_le_bytes([b[5], b[6]])) + 10,
-        };
-        check((head..=4123).contains(&size))?;
-        Ok((b.len() >= size).then(|| b.drain(..size).collect()))
-    }
-}
 struct Ble {
     peer: Peripheral,
     shell: Characteristic,
@@ -333,37 +280,5 @@ mod tests {
             TransportError::from(error),
             TransportError::Timeout(_)
         ));
-    }
-
-    #[test]
-    fn fragmented_and_coalesced() {
-        for (m, wire) in [
-            (
-                Model::HuaweiFreeBuds5i,
-                plugbay_protocols::huawei_freebuds::frame(0x0108, &[(1, &[])]).unwrap(),
-            ),
-            (
-                Model::CmfBuds2Pro,
-                plugbay_protocols::nothing_cmf_buds::Profile::Modbus
-                    .frame(0x4007, 5, &[1, 2, 55])
-                    .unwrap(),
-            ),
-            (
-                Model::CmfWatch2Pro,
-                w::frame(w::BATTERY, &[50, 1], Some(&rand::random())).unwrap(),
-            ),
-        ] {
-            let mut f = Frames::new(m);
-            for &b in &wire[..wire.len() - 1] {
-                f.bytes.push(b);
-                assert!(f.take().unwrap().is_none())
-            }
-            f.bytes.push(*wire.last().unwrap());
-            f.bytes.extend(&wire);
-            for _ in 0..2 {
-                assert_eq!(f.take().unwrap().as_ref(), Some(&wire))
-            }
-            assert!(f.bytes.is_empty());
-        }
     }
 }

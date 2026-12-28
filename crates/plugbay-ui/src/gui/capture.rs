@@ -1,0 +1,134 @@
+//! Optional maintainer tool. PLUGBAY_CAPTURE=<directory> with --features capture
+//! and --mock exercises the real window, without modifying user settings.
+use super::*;
+use iced::window::{Id, Screenshot};
+use std::path::PathBuf;
+#[derive(Clone, Debug)]
+pub(super) enum Step {
+    Show(Id, usize),
+    Save(Id, usize, Screenshot),
+}
+const SCREENS: &[(&str, Page, &str, Mode)] = &[
+    ("overview", Page::Overview, "freebuds", Mode::Dark),
+    ("freebuds-5i", Page::Details, "freebuds", Mode::Light),
+    ("cmf-watch-pro-2", Page::Details, "watch", Mode::Dark),
+    ("cmf-buds-pro-2", Page::Details, "cmf", Mode::Light),
+    ("sony-xm5", Page::Details, "xm5", Mode::Dark),
+    ("nothing-ear-2", Page::Details, "ear2", Mode::Dark),
+    ("nothing-ear-a", Page::Details, "ear-a", Mode::Light),
+    ("nothing-ear", Page::Details, "ear", Mode::Light),
+    ("settings", Page::Settings, "freebuds", Mode::Light),
+    ("devices", Page::Devices, "freebuds", Mode::Light),
+    ("activity", Page::Activity, "freebuds", Mode::Dark),
+    ("add", Page::Add, "freebuds", Mode::Light),
+    ("compact", Page::Details, "freebuds", Mode::Dark),
+];
+const POSTERS: &[(&str, &str, Finish)] = &[
+    ("freebuds", "freebuds", Finish::Graphite),
+    ("cmf", "cmf", Finish::Graphite),
+    ("sony", "xm5", Finish::Graphite),
+    ("ear2", "ear2", Finish::Graphite),
+    ("ear-a", "ear-a", Finish::Graphite),
+    ("ear", "ear", Finish::Graphite),
+    ("watch-graphite", "watch", Finish::Graphite),
+    ("watch-ash", "watch", Finish::Ash),
+    ("watch-orange", "watch", Finish::Orange),
+];
+// Freeze the actual widget at hinge positions and orbit angles for geometry QA.
+const LID_POSES: &[(&str, f32, f32)] = &[
+    ("freebuds-closed", 0., 0.),
+    ("freebuds-opening", 0.18, 0.),
+    ("freebuds-lid-open", 0.45, 0.),
+    ("freebuds-open", 1., 0.),
+    ("freebuds-left", 1., -35.),
+    ("freebuds-right", 1., 35.),
+];
+fn directory() -> Option<PathBuf> {
+    std::env::var_os("PLUGBAY_CAPTURE").map(PathBuf::from)
+}
+pub(super) fn start() -> Task<Message> {
+    if directory().is_none() {
+        return Task::none();
+    }
+    Task::future(async { tokio::time::sleep(Duration::from_millis(500)).await })
+        .then(|()| window::oldest())
+        .and_then(|id| Task::done(Message::Capture(Step::Show(id, 0))))
+}
+impl App {
+    pub(super) fn capture(&mut self, step: Step) -> Task<Message> {
+        if !self.demo {
+            return Task::none();
+        }
+        let posters = std::env::var_os("PLUGBAY_POSTERS").is_some();
+        let poses = std::env::var_os("PLUGBAY_LID_POSES").is_some();
+        match step {
+            Step::Show(id, i) => {
+                let (page, model, theme, finish) = if poses {
+                    let Some(&(_, phase, angle)) = LID_POSES.get(i) else {
+                        return iced::exit();
+                    };
+                    self.visuals.enabled = false;
+                    self.visuals.capture_pose = Some((phase, angle));
+                    (Page::Details, "freebuds", Mode::Light, Finish::Graphite)
+                } else if posters {
+                    let Some(&(_, model, finish)) = POSTERS.get(i / 2) else {
+                        return iced::exit();
+                    };
+                    self.poster = Some(if i % 2 == 0 {
+                        Color::BLACK
+                    } else {
+                        Color::WHITE
+                    });
+                    self.visuals.enabled = false;
+                    (Page::Details, model, Mode::Light, finish)
+                } else {
+                    let Some(&(_, page, model, theme)) = SCREENS.get(i) else {
+                        return iced::exit();
+                    };
+                    (page, model, theme, Finish::Orange)
+                };
+                self.theme.mode = theme;
+                self.selected = Some(DeviceId(format!("mock-{model}")));
+                self.visuals.stop();
+                if model == "watch" {
+                    self.visuals.choose(self.selected.clone().unwrap(), finish);
+                }
+                self.navigate(page);
+                let size = if !posters && !poses && i + 1 == SCREENS.len() {
+                    Size::new(640., 520.)
+                } else {
+                    Size::new(WIDTH, HEIGHT)
+                };
+                window::resize(id, size).chain(
+                    Task::future(async move {
+                        tokio::time::sleep(Duration::from_millis(if posters { 420 } else { 1100 }))
+                            .await
+                    })
+                    .then(move |()| window::screenshot(id))
+                    .map(move |s| Message::Capture(Step::Save(id, i, s))),
+                )
+            }
+            Step::Save(id, i, shot) => {
+                let dest = directory().unwrap();
+                std::fs::create_dir_all(&dest).unwrap();
+                let name = if poses {
+                    LID_POSES[i].0.to_string()
+                } else if posters {
+                    format!("{}-{}", POSTERS[i / 2].0, i % 2)
+                } else {
+                    SCREENS[i].0.to_string()
+                };
+                std::fs::write(
+                    dest.join(format!(
+                        "{name}-{}x{}.rgba",
+                        shot.size.width, shot.size.height
+                    )),
+                    &shot.rgba,
+                )
+                .unwrap();
+                eprintln!("Captured {name}");
+                Task::done(Message::Capture(Step::Show(id, i + 1)))
+            }
+        }
+    }
+}
