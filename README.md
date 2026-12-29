@@ -48,6 +48,10 @@ The macOS images below show the built-in emulator. Readings and device responses
 | --- | --- |
 | ![Sony WH-1000XM5 in the emulator](docs/screenshots/sony-xm5.webp) | ![Nothing Ear (a) in the emulator](docs/screenshots/nothing-ear-a.webp) |
 
+| Compact 640×520 window | Recovering from a disconnect |
+| --- | --- |
+| ![ANC and equalizer in the minimum window size](docs/screenshots/compact.webp) | ![Emulated connection loss and reconnect button](docs/screenshots/emulator-disconnected.webp) |
+
 ## Features
 
 - View connection and battery readings, with periodic refresh in a native session.
@@ -112,6 +116,8 @@ Emulator Mode is off by default. Open **Настройки → Режим эму
 - macOS: `~/Library/Application Support/plugbay/settings.toml`.
 
 It creates virtual FreeBuds 5i, CMF Buds Pro 2, CMF Watch Pro 2, Sony WH-1000XM5 and Nothing Ear (2), Ear (a), Ear (2024) with synthetic battery, ANC, equalizer, watch-finish and activity data. Commands stay inside the emulator and are never sent to physical devices. The window title and toolbar badge identify the active mode. Resetting the emulator restores its initial readings and controls.
+
+Open a device's **Сценарии эмулятора** section to test a two-second response delay, timeout, or connection loss. The target device's controls stay disabled until the operation completes. After a timeout or disconnect, choose **Подключить** to test session recovery. These scenarios do not validate macOS Bluetooth/HID or physical hardware compatibility.
 
 The `--mock` CLI option remains available and starts the app or command in Emulator Mode even when the saved preference is off:
 

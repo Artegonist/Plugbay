@@ -15,7 +15,7 @@ use iced::{
     widget::{button, column, container, row, scrollable, space, text, text_input},
     window,
 };
-use plugbay_bt::{Action, Controller, PLATFORM};
+use plugbay_bt::{Action, Controller, MockScenario, PLATFORM};
 use plugbay_core::{
     ActivityEvent, Command, Connection, DeviceId, DeviceModel as Model, DeviceState, Equalizer,
     NoiseControlMode as Noise, Snapshot, now,
@@ -265,7 +265,7 @@ impl App {
         }
         Subscription::batch(subscriptions)
     }
-    fn navigate(&mut self, page: Page) {
+    fn navigate(&mut self, page: Page) -> Task<Message> {
         if !matches!(self.page, Page::Details | Page::Add)
             && matches!(page, Page::Details | Page::Add)
         {
@@ -283,6 +283,7 @@ impl App {
         self.filter = 0;
         self.query.clear();
         self.notice = None;
+        iced::widget::operation::snap_to("content", scrollable::RelativeOffset::START)
     }
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
@@ -296,7 +297,14 @@ impl App {
                 self.visuals.software = true;
                 self.visuals.stop();
             }
-            Message::Preview(id, index, level) => self.preview = Some((id, index, level)),
+            Message::Preview(id, index, level) => {
+                if !self
+                    .pending
+                    .blocks(&Action::Level(id.clone(), index, level))
+                {
+                    self.preview = Some((id, index, level));
+                }
+            }
             Message::CommitLevel => {
                 if let Some((id, index, level)) = self.preview.take() {
                     return self.update(Message::Do(Action::Level(id, index, level)));
@@ -335,36 +343,47 @@ impl App {
                 self.save_settings();
             }
             Message::Sidebar => self.collapsed = !self.collapsed,
-            Message::Go(page) => self.navigate(page),
+            Message::Go(page) => return self.navigate(page),
             Message::Filter(i) => self.filter = i,
             Message::Select(id) => {
                 if self.page == Page::Details && self.selected.as_ref() == Some(&id) {
                     return Task::none();
                 }
                 self.selected = Some(id);
-                self.navigate(Page::Details)
+                return self.navigate(Page::Details);
             }
-            Message::Back => self.navigate(if matches!(self.page, Page::Details | Page::Add) {
-                self.parent
-            } else {
-                Page::Overview
-            }),
+            Message::Back => {
+                return self.navigate(if matches!(self.page, Page::Details | Page::Add) {
+                    self.parent
+                } else {
+                    Page::Overview
+                });
+            }
             Message::Search(s) => {
                 self.visuals.stop();
                 self.query = s;
                 self.filter = 0;
-                self.page = Page::Devices
+                self.page = Page::Devices;
+                return iced::widget::operation::snap_to(
+                    "content",
+                    scrollable::RelativeOffset::START,
+                );
             }
             Message::ResetFilters => {
                 self.query.clear();
                 self.filter = 0;
                 self.page = Page::Devices;
                 self.visuals.stop();
-                return iced::widget::operation::focus("search");
+                return iced::widget::operation::snap_to(
+                    "content",
+                    scrollable::RelativeOffset::START,
+                )
+                .chain(iced::widget::operation::focus("search"));
             }
             Message::Find => {
-                self.navigate(Page::Devices);
-                return iced::widget::operation::focus("search");
+                return self
+                    .navigate(Page::Devices)
+                    .chain(iced::widget::operation::focus("search"));
             }
             Message::Width(w) => self.width = w,
             Message::Demo => {
@@ -385,11 +404,11 @@ impl App {
                 self.generation += 1;
                 self.selected = None;
                 self.visuals.clear_finishes();
-                self.navigate(Page::Overview);
+                let navigation = self.navigate(Page::Overview);
                 self.settings = settings;
                 self.demo = demo;
                 self.hub = Controller::spawn(demo);
-                return self.listen();
+                return Task::batch([self.listen(), navigation]);
             }
             Message::ResetDemo => {
                 if self.demo {
@@ -397,9 +416,9 @@ impl App {
                     self.generation += 1;
                     self.selected = None;
                     self.visuals.clear_finishes();
-                    self.navigate(Page::Overview);
+                    let navigation = self.navigate(Page::Overview);
                     self.hub = Controller::spawn(true);
-                    return self.listen();
+                    return Task::batch([self.listen(), navigation]);
                 }
             }
             Message::Changed(g) => {
@@ -543,6 +562,7 @@ impl App {
         let main = column![
             self.toolbar(p),
             scrollable(body)
+                .id("content")
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::new()
                         .width(5)

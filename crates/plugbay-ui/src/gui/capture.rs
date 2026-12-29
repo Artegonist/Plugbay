@@ -6,6 +6,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub(super) enum Step {
     Show(Id, usize),
+    Prepare(Id, usize),
     Save(Id, usize, Screenshot),
 }
 const SCREENS: &[(&str, Page, &str, Mode)] = &[
@@ -22,6 +23,29 @@ const SCREENS: &[(&str, Page, &str, Mode)] = &[
     ("activity", Page::Activity, "freebuds", Mode::Dark),
     ("add", Page::Add, "freebuds", Mode::Light),
     ("compact", Page::Details, "freebuds", Mode::Dark),
+    ("compact-cmf", Page::Details, "cmf", Mode::Light),
+    ("compact-watch", Page::Details, "watch", Mode::Dark),
+    ("empty-search", Page::Devices, "freebuds", Mode::Light),
+    (
+        "compact-empty-search",
+        Page::Devices,
+        "freebuds",
+        Mode::Dark,
+    ),
+    ("emulator-controls", Page::Details, "freebuds", Mode::Light),
+    ("emulator-waiting", Page::Details, "freebuds", Mode::Dark),
+    (
+        "emulator-disconnected",
+        Page::Details,
+        "freebuds",
+        Mode::Light,
+    ),
+    (
+        "emulator-reconnected",
+        Page::Details,
+        "freebuds",
+        Mode::Dark,
+    ),
 ];
 const POSTERS: &[(&str, &str, Finish)] = &[
     ("freebuds", "freebuds", Finish::Graphite),
@@ -93,20 +117,62 @@ impl App {
                 if model == "watch" {
                     self.visuals.choose(self.selected.clone().unwrap(), finish);
                 }
-                self.navigate(page);
-                let size = if !posters && !poses && i + 1 == SCREENS.len() {
+                let navigation = self.navigate(page);
+                let name = if posters || poses { "" } else { SCREENS[i].0 };
+                if name.ends_with("empty-search") {
+                    self.query = "несуществующее устройство".into();
+                }
+                let size = if name.starts_with("compact") {
                     Size::new(640., 520.)
                 } else {
                     Size::new(WIDTH, HEIGHT)
                 };
-                window::resize(id, size).chain(
-                    Task::future(async move {
-                        tokio::time::sleep(Duration::from_millis(if posters { 420 } else { 1100 }))
-                            .await
-                    })
-                    .then(move |()| window::screenshot(id))
-                    .map(move |s| Message::Capture(Step::Save(id, i, s))),
+                navigation.chain(window::resize(id, size)).chain(
+                    Task::future(async { tokio::time::sleep(Duration::from_millis(150)).await })
+                        .map(move |()| Message::Capture(Step::Prepare(id, i))),
                 )
+            }
+            Step::Prepare(id, i) => {
+                let name = if posters || poses { "" } else { SCREENS[i].0 };
+                let scroll = if matches!(name, "emulator-controls" | "emulator-waiting") {
+                    iced::widget::operation::snap_to_end("content")
+                } else {
+                    Task::none()
+                };
+                let screenshot = Task::future(async move {
+                    tokio::time::sleep(Duration::from_millis(
+                        if posters || name == "emulator-waiting" {
+                            420
+                        } else {
+                            1100
+                        },
+                    ))
+                    .await
+                })
+                .then(move |()| window::screenshot(id))
+                .map(move |s| Message::Capture(Step::Save(id, i, s)));
+                let target = DeviceId("mock-freebuds".into());
+                match name {
+                    "emulator-waiting" => Task::batch([
+                        self.update(Message::Do(Action::Simulate(
+                            target,
+                            MockScenario::SlowResponse,
+                        ))),
+                        scroll.chain(screenshot),
+                    ]),
+                    "emulator-disconnected" => self
+                        .update(Message::Do(Action::Simulate(
+                            target,
+                            MockScenario::Disconnect,
+                        )))
+                        .chain(scroll)
+                        .chain(screenshot),
+                    "emulator-reconnected" => self
+                        .update(Message::Do(Action::Connect(target)))
+                        .chain(scroll)
+                        .chain(screenshot),
+                    _ => scroll.chain(screenshot),
+                }
             }
             Step::Save(id, i, shot) => {
                 let dest = directory().unwrap();
@@ -127,7 +193,12 @@ impl App {
                 )
                 .unwrap();
                 eprintln!("Captured {name}");
-                Task::done(Message::Capture(Step::Show(id, i + 1)))
+                if name == "emulator-waiting" {
+                    Task::future(async { tokio::time::sleep(Duration::from_secs(2)).await })
+                        .map(move |()| Message::Capture(Step::Show(id, i + 1)))
+                } else {
+                    Task::done(Message::Capture(Step::Show(id, i + 1)))
+                }
             }
         }
     }

@@ -267,6 +267,12 @@ impl App {
                 14,
                 p.secondary,
             ));
+        } else {
+            content = content.push(txt(
+                "Подключите виртуальное устройство, чтобы продолжить проверку.",
+                13,
+                p.secondary,
+            ));
         }
         if !detail {
             content = content.push(
@@ -291,7 +297,7 @@ impl App {
     }
     fn showcase(&self, p: Palette, d: &DeviceState, detail: bool) -> View {
         let size = if self.narrow() {
-            208.
+            128.
         } else if detail {
             304.
         } else {
@@ -302,12 +308,21 @@ impl App {
             .spacing(8);
         if detail && !self.visuals.software {
             let turned = self.visuals.angle.abs() > 0.1;
-            let mut actions = row![
+            let hint = row![
                 glyph(icon!("turn"), 18., p.muted),
-                txt("Потяните для поворота", 12, p.muted)
+                txt(
+                    if self.narrow() {
+                        "Поворот мышью"
+                    } else {
+                        "Потяните для поворота"
+                    },
+                    12,
+                    p.muted
+                )
             ]
             .align_y(Center)
             .spacing(7);
+            let mut action = None;
             if turned || self.visuals.enabled && connected(d) {
                 let enabled = !self.visuals.playing();
                 let msg = if turned {
@@ -315,7 +330,7 @@ impl App {
                 } else {
                     Message::Replay(d.id.clone())
                 };
-                actions = actions.push(
+                action = Some(
                     press(
                         p,
                         row![
@@ -342,11 +357,27 @@ impl App {
                     .padding([6, 8]),
                 );
             }
-            left = left.push(container(actions).center_y(30));
+            let actions: View = if self.narrow() {
+                let mut layout = column![hint].align_x(Center).spacing(2);
+                if let Some(action) = action {
+                    layout = layout.push(action);
+                }
+                layout.into()
+            } else {
+                let mut layout = row![hint].align_y(Center);
+                if let Some(action) = action {
+                    layout = layout.push(action);
+                }
+                container(layout).center_y(30).into()
+            };
+            left = left.push(actions);
         }
         let controls = self.controls(p, d, detail);
         if self.narrow() {
-            column![left.width(Fill), controls].spacing(16).into()
+            row![left.width(140), container(controls).width(Fill)]
+                .spacing(16)
+                .align_y(Center)
+                .into()
         } else {
             row![
                 left.width(FillPortion(10)),
@@ -493,6 +524,7 @@ impl App {
         }
         let mut body = column![self.showcase(p, d, true), group(p, info)].spacing(22);
         if self.demo && connected(d) {
+            let busy = self.pending.blocks(&Action::Level(d.id.clone(), 0, 0));
             let mut bars = row![].spacing(25);
             for (i, (label, value)) in cells(d).into_iter().enumerate() {
                 let value = self
@@ -508,7 +540,13 @@ impl App {
                             space().width(Fill),
                             txt(percent(value), 13, p.text)
                         ],
-                        gauge(p, d, i, value)
+                        if busy {
+                            container(txt("Ожидаем ответ…", 12, p.muted))
+                                .height(16)
+                                .into()
+                        } else {
+                            gauge(p, d, i, value)
+                        }
                     ]
                     .width(Fill)
                     .spacing(7),
@@ -517,7 +555,49 @@ impl App {
             body = body
                 .push(column![bold("Заряд в эмуляторе", 14, p.text), panel(p, bars)].spacing(10));
         }
+        if self.demo {
+            body = body.push(self.emulator_scenarios(p, d));
+        }
         body.into()
+    }
+    fn emulator_scenarios(&self, p: Palette, d: &DeviceState) -> View {
+        let checking = self.pending.simulating(&d.id);
+        let busy = self
+            .pending
+            .blocks(&Action::Simulate(d.id.clone(), MockScenario::SlowResponse));
+        let mut content = column![txt(
+            if checking {
+                "Ожидаем ответ виртуального устройства. Управление им временно недоступно."
+            } else if connected(d) {
+                "Задержка сохраняет соединение. После таймаута или разрыва подключите устройство снова."
+            } else {
+                "Соединение закрыто. Подключите устройство снова, чтобы продолжить проверку."
+            },
+            13,
+            p.secondary
+        )]
+        .spacing(12);
+        if connected(d) {
+            let mut actions = row![].spacing(8);
+            for (title, scenario) in [
+                ("Задержка 2 с", MockScenario::SlowResponse),
+                ("Таймаут", MockScenario::Timeout),
+                ("Разрыв связи", MockScenario::Disconnect),
+            ] {
+                actions = actions.push(control(
+                    p,
+                    title,
+                    false,
+                    (!busy).then(|| Message::Do(Action::Simulate(d.id.clone(), scenario))),
+                ));
+            }
+            content = content.push(actions);
+        } else {
+            content = content.push(self.connect(p, d));
+        }
+        column![bold("Сценарии эмулятора", 14, p.text), panel(p, content)]
+            .spacing(10)
+            .into()
     }
     pub(super) fn settings(&self, p: Palette) -> View {
         let mut general = vec![line(

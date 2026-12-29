@@ -11,6 +11,7 @@ enum Control {
     Eq(DeviceId),
     Sync(DeviceId),
     Notification(DeviceId),
+    Simulation(DeviceId),
     Scan,
     Refresh,
 }
@@ -19,6 +20,7 @@ fn control(action: &Action) -> Option<Control> {
         Action::Scan => Control::Scan,
         Action::Refresh => Control::Refresh,
         Action::Connect(id) | Action::Disconnect(id) => Control::Connection(id.clone()),
+        Action::Simulate(id, _) => Control::Simulation(id.clone()),
         Action::Request(id, op) => match op {
             Command::Battery => Control::Battery(id.clone()),
             Command::Anc(_) | Command::ReadAnc => Control::Noise(id.clone()),
@@ -37,12 +39,24 @@ impl Pending {
         !self.0.is_empty()
     }
     pub fn blocks(&self, action: &Action) -> bool {
-        if let Action::Request(id, _) | Action::Level(id, ..) = action
+        if let Action::Connect(id)
+        | Action::Disconnect(id)
+        | Action::Request(id, _)
+        | Action::Level(id, ..)
+        | Action::Simulate(id, _) = action
+            && self.simulating(id)
+        {
+            return true;
+        }
+        if let Action::Request(id, _) | Action::Level(id, ..) | Action::Simulate(id, _) = action
             && self.0.contains(&Control::Connection(id.clone()))
         {
             return true;
         }
         control(action).is_some_and(|key| self.0.contains(&key))
+    }
+    pub fn simulating(&self, id: &DeviceId) -> bool {
+        self.0.contains(&Control::Simulation(id.clone()))
     }
     pub fn begin(&mut self, action: &Action) {
         if let Some(key) = control(action) {
@@ -76,5 +90,35 @@ mod tests {
         assert!(busy.blocks(&Action::Disconnect(id)));
         busy.begin(&Action::Scan);
         assert!(busy.blocks(&Action::Scan));
+    }
+    #[test]
+    fn simulation_reserves_only_its_device_until_completion() {
+        let mut busy = Pending::default();
+        let id = DeviceId("first".into());
+        let scenario = Action::Simulate(id.clone(), MockScenario::SlowResponse);
+        busy.begin(&scenario);
+        for action in [
+            Action::Simulate(id.clone(), MockScenario::Disconnect),
+            Action::Request(id.clone(), Command::Battery),
+            Action::Request(id.clone(), Command::Anc(Noise::Off)),
+            Action::Request(id.clone(), Command::Eq(Equalizer::Bass)),
+            Action::Level(id.clone(), 0, 20),
+            Action::Disconnect(id.clone()),
+            Action::Connect(id.clone()),
+        ] {
+            assert!(busy.blocks(&action));
+        }
+        let other = Action::Request(DeviceId("other".into()), Command::Battery);
+        assert!(!busy.blocks(&other));
+        busy.begin(&other);
+        busy.complete(&other);
+        assert!(busy.simulating(&id));
+        assert!(!busy.blocks(&Action::Scan));
+        busy.complete(&scenario);
+        assert!(!busy.simulating(&id));
+        assert!(!busy.blocks(&scenario));
+        assert!(!busy.blocks(&Action::Connect(id.clone())));
+        busy.begin(&Action::Connect(id));
+        assert!(busy.blocks(&scenario));
     }
 }

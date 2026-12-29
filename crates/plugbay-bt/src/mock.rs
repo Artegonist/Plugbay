@@ -6,6 +6,15 @@ use plugbay_protocols::{
 };
 use std::{collections::VecDeque, io};
 
+/// One synthetic response, handled by the same driver as a real transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MockScenario {
+    /// Delay the next read for two seconds on the Bluetooth worker.
+    SlowResponse,
+    Timeout,
+    Disconnect,
+}
+
 #[derive(Default)]
 enum Stage {
     #[default]
@@ -26,6 +35,7 @@ pub struct MockTransport {
     stage: Stage,
     queue: VecDeque<Vec<u8>>,
     sony_seq: u8,
+    next_read: Option<MockScenario>,
 }
 impl MockTransport {
     pub fn new(model: DeviceModel, levels: [u8; 3]) -> Self {
@@ -41,7 +51,11 @@ impl MockTransport {
             stage: Stage::Idle,
             queue: VecDeque::new(),
             sony_seq: 0,
+            next_read: None,
         }
+    }
+    pub fn simulate_next_read(&mut self, scenario: MockScenario) {
+        self.next_read = Some(scenario);
     }
     pub fn set_level(&mut self, index: usize, level: u8) -> Result<()> {
         check(
@@ -231,6 +245,20 @@ impl Transport for MockTransport {
         Ok(())
     }
     fn read(&mut self) -> Result<Vec<u8>> {
+        match self.next_read.take() {
+            Some(MockScenario::SlowResponse) => {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Some(scenario) => {
+                self.queue.clear();
+                return Err(match scenario {
+                    MockScenario::Timeout => io::ErrorKind::TimedOut,
+                    _ => io::ErrorKind::ConnectionReset,
+                }
+                .into());
+            }
+            None => {}
+        }
         self.queue
             .pop_front()
             .ok_or(io::ErrorKind::WouldBlock.into())

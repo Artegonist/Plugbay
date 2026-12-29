@@ -5,7 +5,7 @@ mod mock;
 #[cfg(feature = "native")]
 mod radio;
 pub use error::TransportError;
-pub use mock::MockTransport;
+pub use mock::{MockScenario, MockTransport};
 use plugbay_core::{
     ActivityEvent as Event, Command, Connection, DeviceId, DeviceModel as Model, DeviceState,
     Report, Snapshot, Store, now,
@@ -86,6 +86,8 @@ pub enum Action {
     Request(DeviceId, Command),
     /// Change one virtual cell without replaying stale readings from the UI.
     Level(DeviceId, usize, u8),
+    /// Exercise one connected virtual peer; native transports reject this action.
+    Simulate(DeviceId, MockScenario),
     Scan,
     Refresh,
 }
@@ -420,6 +422,23 @@ impl DeviceManager {
                     return Err(io::ErrorKind::Unsupported.into());
                 };
                 peer.set_level(index, level)?;
+                self.request(id, Command::Battery)
+            }
+            Action::Simulate(id, scenario) => {
+                let Link::Virtual(peer) = &mut self.session(&id)?.link else {
+                    return Err(io::ErrorKind::Unsupported.into());
+                };
+                peer.simulate_next_read(scenario);
+                self.snapshot.log(Event::ConnectionStep {
+                    id: id.clone(),
+                    label: match scenario {
+                        MockScenario::SlowResponse => "Эмулятор: ответ с задержкой 2 секунды",
+                        MockScenario::Timeout => "Эмулятор: таймаут ответа",
+                        MockScenario::Disconnect => "Эмулятор: разрыв связи",
+                    }
+                    .into(),
+                });
+                publish(&self.snapshot);
                 self.request(id, Command::Battery)
             }
             Action::Scan => {

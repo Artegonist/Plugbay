@@ -1,6 +1,6 @@
 //! End-to-end public API test. No platform Bluetooth library or display required.
 use plugbay_bt::{
-    Action, Controller, MockTransport, Transport, TransportError,
+    Action, Controller, MockScenario, MockTransport, Transport, TransportError,
     adapter::{RadioAdapter, Scan},
 };
 use plugbay_core::{Command, Connection, DeviceId, DeviceModel, Equalizer, NoiseControlMode};
@@ -74,11 +74,98 @@ fn transport_timeout_is_published_before_completion_and_allows_reconnect() {
         run(Action::Level(id(), 0, 33)),
         Err(TransportError::Unsupported(_))
     ));
+    assert!(matches!(
+        run(Action::Simulate(id(), MockScenario::Disconnect)),
+        Err(TransportError::Unsupported(_))
+    ));
+    assert_eq!(
+        worker.store.snapshot().devices[0].connection,
+        Connection::Connected
+    );
     run(Action::Request(id(), Command::Eq(Equalizer::Bass))).unwrap();
     let snap = worker.store.snapshot();
     assert!(snap.error.is_none());
     assert_eq!(snap.devices[0].eq, Some(Equalizer::Bass));
     assert_eq!(snap.devices[0].battery.left, Some(40));
+}
+
+#[test]
+fn emulator_faults_disconnect_only_the_target_and_allow_all_profiles_to_reconnect() {
+    let worker = Controller::spawn(true);
+    let run = |action| worker.send(action).unwrap().blocking_recv().unwrap();
+    run(Action::Scan).unwrap();
+    let initial = worker.store.snapshot();
+    for device in &initial.devices {
+        for scenario in [MockScenario::Timeout, MockScenario::Disconnect] {
+            let error = run(Action::Simulate(device.id.clone(), scenario)).unwrap_err();
+            assert!(matches!(
+                (scenario, &error),
+                (MockScenario::Timeout, TransportError::Timeout(_))
+                    | (MockScenario::Disconnect, TransportError::Disconnected(_))
+            ));
+            let snapshot = worker.store.snapshot();
+            assert_eq!(snapshot.error, Some(error.message()));
+            for other in &snapshot.devices {
+                assert_eq!(
+                    other.connection,
+                    if other.id == device.id {
+                        Connection::Disconnected
+                    } else {
+                        Connection::Connected
+                    }
+                );
+            }
+            run(Action::Connect(device.id.clone())).unwrap();
+            run(Action::Request(device.id.clone(), Command::Battery)).unwrap();
+            let snapshot = worker.store.snapshot();
+            let reconnected = snapshot.devices.iter().find(|d| d.id == device.id).unwrap();
+            assert_eq!(reconnected.connection, Connection::Connected);
+            assert_eq!(reconnected.battery, device.battery);
+            assert!(snapshot.error.is_none());
+        }
+    }
+}
+
+#[test]
+fn slow_mock_response_keeps_the_worker_queue_and_transport_usable() {
+    let worker = Controller::spawn(true);
+    worker
+        .send(Action::Scan)
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let id = DeviceId("mock-freebuds".into());
+    let other = DeviceId("mock-ear-a".into());
+    let started = std::time::Instant::now();
+    let slow = worker
+        .send(Action::Simulate(id.clone(), MockScenario::SlowResponse))
+        .unwrap();
+    let queued = worker
+        .send(Action::Request(other.clone(), Command::Eq(Equalizer::Bass)))
+        .unwrap();
+    slow.blocking_recv().unwrap().unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+    queued.blocking_recv().unwrap().unwrap();
+    // The delay is consumed by one response, and the next command stays valid.
+    worker
+        .send(Action::Request(id, Command::Anc(NoiseControlMode::Off)))
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let snapshot = worker.store.snapshot();
+    assert!(snapshot.error.is_none());
+    assert!(
+        snapshot
+            .devices
+            .iter()
+            .all(|d| d.connection == Connection::Connected)
+    );
+    assert_eq!(
+        snapshot.devices.iter().find(|d| d.id == other).unwrap().eq,
+        Some(Equalizer::Bass)
+    );
 }
 
 #[test]
