@@ -10,9 +10,106 @@ use iced::{
 use iced_renderer::wgpu::primitive::Renderer as _;
 use std::{collections::HashMap, io::Read};
 
+// Models in one family share GPU geometry and the matching software poster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Art {
+    Freebuds,
+    Cmf,
+    Sony,
+    Watch,
+    Ear2,
+    EarA,
+    Ear,
+    CmfPair,
+    Buds,
+    Galaxy,
+    Blade,
+    Clip,
+    Neckband,
+    Headset,
+}
+impl From<Model> for Art {
+    fn from(model: Model) -> Self {
+        use Model::*;
+        match model {
+            CmfWatch2Pro => Self::Watch,
+            CmfBuds2Pro => Self::Cmf,
+            CmfBuds | CmfBudsPro | CmfBuds2 => Self::CmfPair,
+            SonyXm4 | SonyXm5 | SonyXm6 | SonyCh520 | SonyCh720N => Self::Sony,
+            NothingEar2 => Self::Ear2,
+            NothingEarA => Self::EarA,
+            NothingEar2024 => Self::Ear,
+            HuaweiFreeBuds5i | HuaweiFreeBuds4i | HuaweiFreeBuds6i | HuaweiFreeBuds7i => {
+                Self::Freebuds
+            }
+            HuaweiFreeClip | HuaweiFreeClip2 => Self::Clip,
+            JblWaveBuds2 | TozoNc9Pro | GalaxyBuds | GalaxyOn | GalaxyLive | GalaxyPro
+            | Galaxy2 | Galaxy2Pro | GalaxyFe | GalaxyCore => Self::Galaxy,
+            Galaxy3 | Galaxy3Pro | Galaxy3Fe | Galaxy4 | Galaxy4Pro => Self::Blade,
+            _ => match model.form() {
+                plugbay_core::Form::Neckband => Self::Neckband,
+                plugbay_core::Form::Headphones => Self::Headset,
+                _ => Self::Buds,
+            },
+        }
+    }
+}
+impl Art {
+    fn mesh(self) -> &'static [u8] {
+        match self {
+            Self::Freebuds => include_bytes!("../../assets/devices/freebuds.mesh"),
+            Self::Cmf => include_bytes!("../../assets/devices/cmf.mesh"),
+            Self::Sony => include_bytes!("../../assets/devices/sony.mesh"),
+            Self::Watch => include_bytes!("../../assets/devices/watch.mesh"),
+            Self::Ear2 => include_bytes!("../../assets/devices/ear2.mesh"),
+            Self::EarA => include_bytes!("../../assets/devices/ear-a.mesh"),
+            Self::Ear => include_bytes!("../../assets/devices/ear.mesh"),
+            Self::CmfPair => include_bytes!("../../assets/devices/cmf-pair.mesh"),
+            Self::Buds => include_bytes!("../../assets/devices/buds.mesh"),
+            Self::Galaxy => include_bytes!("../../assets/devices/galaxy.mesh"),
+            Self::Blade => include_bytes!("../../assets/devices/blade.mesh"),
+            Self::Clip => include_bytes!("../../assets/devices/clip.mesh"),
+            Self::Neckband => include_bytes!("../../assets/devices/neckband.mesh"),
+            Self::Headset => include_bytes!("../../assets/devices/headset.mesh"),
+        }
+    }
+    fn poster(self, finish: usize) -> &'static advanced::image::Handle {
+        macro_rules! poster {
+            ($file:literal) => {{
+                static IMAGE: std::sync::LazyLock<advanced::image::Handle> =
+                    std::sync::LazyLock::new(|| {
+                        advanced::image::Handle::from_bytes(
+                            include_bytes!(concat!("../../assets/devices/", $file, ".webp"))
+                                .as_slice(),
+                        )
+                    });
+                &IMAGE
+            }};
+        }
+        match self {
+            Self::Watch if finish == 1 => poster!("watch-ash"),
+            Self::Watch if finish == 2 => poster!("watch-orange"),
+            Self::Freebuds => poster!("freebuds"),
+            Self::Cmf => poster!("cmf"),
+            Self::Sony => poster!("sony"),
+            Self::Watch => poster!("watch-graphite"),
+            Self::Ear2 => poster!("ear2"),
+            Self::EarA => poster!("ear-a"),
+            Self::Ear => poster!("ear"),
+            Self::CmfPair => poster!("cmf-pair"),
+            Self::Buds => poster!("buds"),
+            Self::Galaxy => poster!("galaxy"),
+            Self::Blade => poster!("blade"),
+            Self::Clip => poster!("clip"),
+            Self::Neckband => poster!("neckband"),
+            Self::Headset => poster!("headset"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Pose {
-    pub model: Model,
+    pub model: Art,
     pub size: f32,
     pub matrices: [[f32; 16]; 4],
     pub strap: [f32; 4],
@@ -44,32 +141,8 @@ impl Widget<Message, IcedTheme, Renderer> for Pose {
         match renderer {
             Renderer::Primary(r) => r.draw_primitive(bounds, self.clone()),
             Renderer::Secondary(r) => {
-                use advanced::image::{Handle, Image, Renderer as _};
-                use std::sync::LazyLock;
-                static POSTERS: LazyLock<[Handle; 9]> = LazyLock::new(|| {
-                    [
-                        include_bytes!("../../assets/devices/freebuds.webp").as_slice(),
-                        include_bytes!("../../assets/devices/cmf.webp").as_slice(),
-                        include_bytes!("../../assets/devices/sony.webp").as_slice(),
-                        include_bytes!("../../assets/devices/watch-graphite.webp").as_slice(),
-                        include_bytes!("../../assets/devices/watch-ash.webp").as_slice(),
-                        include_bytes!("../../assets/devices/watch-orange.webp").as_slice(),
-                        include_bytes!("../../assets/devices/ear2.webp").as_slice(),
-                        include_bytes!("../../assets/devices/ear-a.webp").as_slice(),
-                        include_bytes!("../../assets/devices/ear.webp").as_slice(),
-                    ]
-                    .map(Handle::from_bytes)
-                });
-                let i = match self.model {
-                    Model::CmfBuds2Pro => 1,
-                    Model::SonyXm5 => 2,
-                    Model::CmfWatch2Pro => 3 + self.finish,
-                    Model::NothingEar2 => 6,
-                    Model::NothingEarA => 7,
-                    Model::NothingEar2024 => 8,
-                    _ => 0,
-                };
-                r.draw_image(Image::new(&POSTERS[i]), bounds, bounds);
+                use advanced::image::{Image, Renderer as _};
+                r.draw_image(Image::new(self.model.poster(self.finish)), bounds, bounds);
             }
         }
     }
@@ -123,16 +196,8 @@ struct Mesh {
     count: u32,
 }
 impl Mesh {
-    fn load(device: &gpu::Device, model: Model) -> Self {
-        let bytes: &[u8] = match model {
-            Model::CmfWatch2Pro => include_bytes!("../../assets/devices/watch.mesh"),
-            Model::CmfBuds2Pro => include_bytes!("../../assets/devices/cmf.mesh"),
-            Model::SonyXm5 => include_bytes!("../../assets/devices/sony.mesh"),
-            Model::NothingEar2 => include_bytes!("../../assets/devices/ear2.mesh"),
-            Model::NothingEarA => include_bytes!("../../assets/devices/ear-a.mesh"),
-            Model::NothingEar2024 => include_bytes!("../../assets/devices/ear.mesh"),
-            _ => include_bytes!("../../assets/devices/freebuds.mesh"),
-        };
+    fn load(device: &gpu::Device, model: Art) -> Self {
+        let bytes = model.mesh();
         let mut raw = Vec::new();
         flate2::read::ZlibDecoder::new(bytes)
             .read_to_end(&mut raw)
@@ -169,8 +234,8 @@ pub(super) struct Studio {
     display: gpu::RenderPipeline,
     dial: gpu::TextureView,
     sampler: gpu::Sampler,
-    meshes: HashMap<Model, Mesh>,
-    targets: HashMap<(Model, u32), Target>,
+    meshes: HashMap<Art, Mesh>,
+    targets: HashMap<(Art, u32), Target>,
 }
 const COLOR: gpu::TextureFormat = gpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth24Plus;

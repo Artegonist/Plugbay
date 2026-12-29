@@ -1,112 +1,87 @@
 <div align="center">
 
-# Plugbay
+![Plugbay for macOS and Linux — CMF Watch Pro 2, CMF Buds Pro 2 and Nothing Ear](docs/screenshots/plugbay.webp)
 
-**Your devices. One quiet window.**
+**English** · [Русский](README.ru.md)
 
-[English](README.md) · [Русский](README.ru.md)
-
-[Download for Mac](#download-and-install) · [Devices](#supported-devices) · [Linux backend handoff](docs/backend.md) · [Development](#development)
-
-![CI](https://img.shields.io/github/actions/workflow/status/Artegonist/Plugbay/ci.yml?branch=dev1&label=CI)
-![Rust](https://img.shields.io/badge/Rust-1.88%2B-orange)
-![License](https://img.shields.io/github/license/Artegonist/Plugbay)
+**[Download for Mac ↗](https://github.com/Artegonist/Plugbay/releases/download/v0.1.0/Plugbay-0.1.0-macos-aarch64.dmg)** &nbsp; · &nbsp; [Linux](#linux) &nbsp; · &nbsp; [Release notes](https://github.com/Artegonist/Plugbay/releases/tag/v0.1.0) &nbsp; · &nbsp; [Source code](https://github.com/Artegonist/Plugbay/tree/v0.1.0)
 
 </div>
 
-Battery, noise control, equalizer and watch controls in a familiar sidebar interface, with light and dark themes and live 3D models. Built with Rust and `iced`. Seven device profiles are available in the emulator, with experimental protocol drivers for native Bluetooth.
+Plugbay brings headphones, earbuds and a watch into one desktop window. Check the charge of each earbud and the case, switch noise control or pick an EQ preset. The interface is in Russian.
 
-![Plugbay overview on macOS in dark mode, using the emulator](docs/screenshots/overview.webp)
+[Install](#download-and-install) · [Device catalog](#supported-devices) · [Try the emulator](#emulator-mode) · [Build from source](#development)
 
-This snapshot is **0.1.0-rc.2 for macOS Apple Silicon**. The shared backend is separated from platform Bluetooth and can be developed without a Mac: [adapter contract, runnable example and checks](docs/backend.md) (Russian). Linux UI polish continues separately. The application interface is currently in Russian.
+| CMF Buds Pro 2 | HUAWEI FreeBuds 5i |
+| :---: | :---: |
+| ![CMF case and noise controls](docs/screenshots/cmf-buds-pro-2.webp) | ![Left, right and case batteries with EQ presets](docs/screenshots/freebuds-5i.webp) |
 
-> Plugbay is built with help from AI tools. Contributors review and edit the code. Device integrations are experimental until verified with physical hardware.
+<details>
+<summary>More screenshots · overview, watch, compact window and connection recovery</summary>
 
-## Contents
+| Overview | CMF Watch Pro 2 |
+| :---: | :---: |
+| ![Overview with the device sidebar](docs/screenshots/overview.webp) | ![Watch with selectable strap finishes](docs/screenshots/cmf-watch-pro-2.webp) |
 
-- [Screenshots](#screenshots)
-- [Features](#features)
-- [Supported devices](#supported-devices)
-- [Download and install](#download-and-install)
-- [Emulator Mode](#emulator-mode)
-- [Command line](#command-line)
-- [Development](#development)
-- [Architecture](#architecture)
-- [License](#license)
+| Compact window · 640 × 520 | Reconnecting |
+| :---: | :---: |
+| ![CMF controls in a compact window](docs/screenshots/compact-cmf.webp) | ![Recovery after an emulated disconnect](docs/screenshots/emulator-disconnected.webp) |
 
-## Screenshots
+</details>
 
-The macOS images below show the built-in emulator. Readings and device responses are synthetic.
-
-| macOS overview | FreeBuds 5i |
-| --- | --- |
-| ![Plugbay overview in emulator mode on macOS](docs/screenshots/overview.webp) | ![FreeBuds 5i controls on macOS](docs/screenshots/freebuds-5i.webp) |
-| CMF Watch Pro 2 | CMF Buds Pro 2 |
-| ![Watch finish selector on macOS](docs/screenshots/cmf-watch-pro-2.webp) | ![CMF Buds Pro 2 controls on macOS](docs/screenshots/cmf-buds-pro-2.webp) |
-
-| Sony WH-1000XM5 | Nothing Ear (a) |
-| --- | --- |
-| ![Sony WH-1000XM5 in the emulator](docs/screenshots/sony-xm5.webp) | ![Nothing Ear (a) in the emulator](docs/screenshots/nothing-ear-a.webp) |
-
-| Compact 640×520 window | Recovering from a disconnect |
-| --- | --- |
-| ![ANC and equalizer in the minimum window size](docs/screenshots/compact.webp) | ![Emulated connection loss and reconnect button](docs/screenshots/emulator-disconnected.webp) |
-
-## Features
-
-- View connection and battery readings, with periodic refresh in a native session.
-- Change ANC and equalizer presets on supported earbuds.
-- Pair the CMF Watch Pro 2, synchronize its clock, and send a test notification.
-- Browse a timestamped activity log and search devices with `Cmd+K` or `Ctrl+K`.
-- Render live 3D geometry: the FreeBuds lid pivots on its hinge and the earbuds lift out of the case. Drag to orbit and reset the viewing angle.
-- Repeated clicks cannot restart an active animation or duplicate a pending control request. Controls unlock after command completion.
-- Choose a light or dark palette, three watch strap finishes, a compact window and reduced motion. Software rendering uses bundled static previews.
-- Switch Emulator Mode on or off in Settings. The choice is saved between launches.
-- Try the same device flows without a Bluetooth adapter or permissions.
-
-## Supported devices
-
-| Device | Transport | Controls | Validation |
-| --- | --- | --- | --- |
-| HUAWEI FreeBuds 5i | Bluetooth Classic RFCOMM, channel 16 | Battery, ANC, equalizer | Protocol tests and emulator; hardware validation pending |
-| CMF Buds Pro 2 | Bluetooth Classic RFCOMM, SDP UUID selection (B172 family) | Battery, ANC, equalizer | Protocol tests and emulator; hardware validation pending |
-| CMF Watch Pro 2 | BLE GATT, service FFF0 | Battery, clock sync, test notification | Protocol tests and emulator; hardware validation pending |
-| Sony WH-1000XM5 | Bluetooth Classic RFCOMM, Sony MDR v2 | Battery, ANC and equalizer according to reported capabilities | Experimental driver and emulator; hardware unverified |
-| Nothing Ear (2) | Bluetooth Classic RFCOMM, SDP B155 | Battery, ANC, equalizer | Experimental driver and emulator; hardware unverified |
-| Nothing Ear (a) | Bluetooth Classic RFCOMM, SDP B162 | Battery, ANC, equalizer | Experimental driver and emulator; hardware unverified |
-| Nothing Ear (2024) | Bluetooth Classic RFCOMM, SDP B171 | Battery, ANC, equalizer | Experimental driver and emulator; hardware unverified |
-| Emulator | In-process virtual devices | Simulated readings, controls, colors, and activity | Automated tests; no adapter required |
-
-Native discovery starts when you choose **Start scan**. Pair earbuds in the operating system first; confirm watch pairing on the watch. Native operation depends on the adapter, permissions, system Bluetooth services, and device firmware. Physical hardware has not been validated for this release.
+*Screenshots show the macOS emulator. All readings in these images are simulated.*
 
 ## Download and install
 
-Find builds and release notes on [GitHub Releases](https://github.com/Artegonist/Plugbay/releases). macOS packages include `.dmg`, `.zip` and `.tar.gz` archives containing `Plugbay.app`, plus `SHA256SUMS.txt`. RC builds are prereleases. Linux archive availability depends on the release.
+| Plugbay 0.1.0 | Download |
+| --- | --- |
+| macOS · Apple Silicon | [DMG](https://github.com/Artegonist/Plugbay/releases/download/v0.1.0/Plugbay-0.1.0-macos-aarch64.dmg) · [ZIP](https://github.com/Artegonist/Plugbay/releases/download/v0.1.0/Plugbay-0.1.0-macos-aarch64.zip) · [TAR.GZ](https://github.com/Artegonist/Plugbay/releases/download/v0.1.0/Plugbay-0.1.0-macos-aarch64.tar.gz) |
+| Linux | [x86_64](https://github.com/Artegonist/Plugbay/releases/download/v0.1.0/Plugbay-0.1.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/Artegonist/Plugbay/releases/download/v0.1.0/Plugbay-0.1.0-linux-aarch64.tar.gz) |
+| Checksums | [SHA256SUMS.txt](https://github.com/Artegonist/Plugbay/releases/download/v0.1.0/SHA256SUMS.txt) |
 
-### macOS · Apple Silicon
+### macOS
 
-Open the `.dmg` and copy `Plugbay.app`, or extract the `.zip`. The app uses an ad-hoc signature and is not notarized. After downloading from a source you trust, remove the quarantine attribute if Gatekeeper prevents launch:
+Open the DMG, drag **Plugbay.app** to **Applications** and launch it from there. The app is ad-hoc signed and not notarized by Apple. If blocked, verify the download against the published checksum before choosing **Open Anyway** in **System Settings → Privacy & Security**.
 
-```bash
-xattr -cr Plugbay.app
-open Plugbay.app
-```
+### Linux
 
-The bundle contains the Bluetooth usage description. For native Bluetooth access, launch the app bundle; macOS may not grant the same permission flow to a bare executable in Terminal. The app asks the system to discover devices only after you start a scan.
+Extract your archive and run the installer from the extracted directory. For example, on x86_64:
 
-### Linux · x86_64 and ARM64
-
-Extract the archive for your architecture and install it for your user:
-
-```bash
-tar -xzf Plugbay-<version>-linux-<architecture>.tar.gz
-cd Plugbay-<version>-linux-<architecture>
+```sh
+tar -xzf Plugbay-0.1.0-linux-x86_64.tar.gz
+cd Plugbay-0.1.0-linux-x86_64
 ./install.sh
 ```
 
-For a system-wide install, use `sudo ./install.sh --prefix /usr/local`. The package includes the executable, desktop entry, scalable SVG icon, license, and documentation. User installs place the executable in `~/.local/bin`; add that directory to `PATH` if your desktop session does not already include it.
+The installer puts `plugbay` in `~/.local/bin`. For a system install use `sudo ./install.sh --prefix /usr/local`. Bluetooth requires BlueZ and access to the adapter. The app builds for Wayland and X11; the Linux UI still needs hardware testing.
 
-For native Bluetooth, use a running BlueZ service with access to the adapter. Wayland and X11 transports are enabled; the current Linux interface needs separate validation. Backend development needs no platform libraries: see the [handoff guide](docs/backend.md).
+### First connection
+
+1. Pair the headphones in your system Bluetooth settings.
+2. In Plugbay, leave **Режим эмулятора** (Emulator Mode) off and click **Начать поиск** (Start scan). Grant Bluetooth access when prompted.
+3. Choose the device. For the CMF Watch Pro 2, confirm pairing on the watch.
+
+Press `⌘ K` or `Ctrl K` to search. Drag a model to rotate it. On the FreeBuds 5i and CMF Buds Pro 2, open the case to see the earbuds lift out. The layout adapts down to 640 × 520. Settings include light and dark themes and reduced motion. Software rendering uses static previews.
+
+## Supported devices
+
+> **Hardware check:** On a Mac, Plugbay read both earbuds’ battery levels, case charge, ANC mode and EQ preset from a physical pair of **HUAWEI FreeBuds 5i**. Writing settings and the other models have yet to be tested on hardware. [Repeat the read-only check](docs/backend.md#freebuds-5i).
+
+All **73 Bluetooth profiles** in the [catalog](crates/plugbay-core/src/devices.rs) are available in the emulator. Native integrations are experimental. Controls depend on the model and firmware; related models may share an illustration.
+
+| Family | Profiles | Connection | Features |
+| --- | ---: | --- | --- |
+| HUAWEI FreeBuds, FreeClip, FreeLace and HONOR Earbuds | 26 | RFCOMM, channel 1 or 16 | Battery, model-specific ANC and EQ |
+| Nothing Ear, Headphone and CMF Buds, Headphone, Neckband | 14 | RFCOMM, NT Link | Battery, model-specific ANC and EQ presets |
+| CMF Watch Pro 2 | 1 | BLE GATT, FFF0 | Battery, clock sync, test notification |
+| Sony WH-1000XM4/5/6, WH-CH520/720N | 5 | RFCOMM, MDR v1/v2 | Battery, ANC and EQ according to driver and device capabilities |
+| Samsung Galaxy Buds | 13 | RFCOMM, two SPP variants | Battery, ANC on select models |
+| Soundcore Life Q30, Space One Pro, Space 2, Liberty 4 Pro and Liberty 5 | 5 | RFCOMM | Battery, ANC |
+| OPPO Enco Air3 Pro, Redmi Buds 5, EarFun Air Pro 4 | 3 | RFCOMM | Battery, ANC |
+| Bose QC35, QC45 and QuietComfort Headphones | 3 | RFCOMM, channel 8 | Battery, model-specific noise modes |
+| JBL TUNE230NC TWS, Wave Buds 2 and TOZO NC9 Pro | 3 | BLE GATT | Battery, ANC. TOZO case level unavailable |
+
+**USB HID** is separate from the Bluetooth catalog. Plugbay can read the battery of compatible USB headsets and receivers via [HeadsetControl](https://github.com/Sapd/HeadsetControl). On macOS run `brew install sapd/headsetcontrol/headsetcontrol` and scan again. On Linux make `headsetcontrol` available on `PATH` and grant HID access. Bluetooth works without it. The integration was tested with HeadsetControl 4.4.0’s virtual test device.
 
 ## Emulator Mode
 
@@ -115,11 +90,11 @@ Emulator Mode is off by default. Open **Настройки → Режим эму
 - Linux: `$XDG_CONFIG_HOME/plugbay/settings.toml` or `~/.config/plugbay/settings.toml`.
 - macOS: `~/Library/Application Support/plugbay/settings.toml`.
 
-It creates virtual FreeBuds 5i, CMF Buds Pro 2, CMF Watch Pro 2, Sony WH-1000XM5 and Nothing Ear (2), Ear (a), Ear (2024) with synthetic battery, ANC, equalizer, watch-finish and activity data. Commands stay inside the emulator and are never sent to physical devices. The window title and toolbar badge identify the active mode. Resetting the emulator restores its initial readings and controls.
+It creates one virtual device per Bluetooth profile with synthetic battery, ANC, equalizer, watch-finish and activity data. Commands stay inside the emulator and are never sent to physical devices. The window title and toolbar badge identify the active mode. Resetting the emulator restores its initial readings and controls.
 
 Open a device's **Сценарии эмулятора** section to test a two-second response delay, timeout, or connection loss. The target device's controls stay disabled until the operation completes. After a timeout or disconnect, choose **Подключить** to test session recovery. These scenarios do not validate macOS Bluetooth/HID or physical hardware compatibility.
 
-The `--mock` CLI option remains available and starts the app or command in Emulator Mode even when the saved preference is off:
+From a [source checkout](#development), `--mock` starts the app in Emulator Mode regardless of the saved preference:
 
 ```bash
 cargo run --locked -p plugbay-ui -- --mock
@@ -139,9 +114,16 @@ ANC modes are `off`, `on`, and `transparency`. JSON status includes `text`, `too
 
 ## Development
 
-Install stable Rust 1.88 or newer with [rustup](https://rustup.rs/).
+Install Rust 1.88 or newer with [rustup](https://rustup.rs/). To build the published version, check out its tag:
 
-### macOS
+```sh
+git clone --branch v0.1.0 https://github.com/Artegonist/Plugbay.git
+cd Plugbay
+```
+
+[Bluetooth adapter guide](docs/backend.md) · [Interface and layout](docs/design.md) · [Rendering tools](tools/README.md)
+
+### Build on macOS
 
 Install Xcode Command Line Tools with `xcode-select --install`. Start the emulator with:
 
@@ -195,6 +177,8 @@ See [tools/README.md](tools/README.md) for real window screenshots and frozen li
 The interface bundles Inter and IBM Plex Mono with their SIL Open Font License files. Palette and spacing notes are in [docs/design.md](docs/design.md); reusable UI values are in [design_tokens.rs](crates/plugbay-ui/src/design_tokens.rs). `examples/bloodsnow.toml` shows a static palette override.
 
 Create feature branches from `dev1` and open pull requests back to `dev1`. Report whether validation used the emulator or physical hardware. For a stacked change, name its feature-branch base in the PR description.
+
+Plugbay is developed with help from AI tools. Contributors review and edit the code.
 
 ## License
 

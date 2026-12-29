@@ -1,16 +1,19 @@
 //! Host sessions, a bounded worker for iced, and interchangeable wire transports.
 pub mod adapter;
 mod error;
+#[cfg(feature = "native")]
+mod hid;
 mod mock;
 #[cfg(feature = "native")]
 mod radio;
 pub use error::TransportError;
 pub use mock::{MockScenario, MockTransport};
+use plugbay_core::Protocol;
 use plugbay_core::{
     ActivityEvent as Event, Command, Connection, DeviceId, DeviceModel as Model, DeviceState,
     Report, Snapshot, Store, now,
 };
-use plugbay_protocols::drivers::{B172, FreeBuds, Watch};
+use plugbay_protocols::drivers::{Buds, FreeBuds, Watch};
 pub use plugbay_protocols::{DeviceDriver, Transport};
 #[cfg(feature = "native")]
 pub use radio::PLATFORM;
@@ -45,20 +48,46 @@ impl Link {
 struct Session {
     link: Link,
     driver: Box<dyn DeviceDriver>,
+    usb: bool,
 }
 impl Session {
     fn new(model: Model, mut link: Link, mut step: impl FnMut(&str)) -> Result<Self> {
-        let driver: Box<dyn DeviceDriver> = match model {
-            Model::HuaweiFreeBuds5i => Box::new(FreeBuds),
-            Model::SonyXm5 => {
+        let driver: Box<dyn DeviceDriver> = match model.protocol() {
+            Protocol::Huawei(_) => Box::new(FreeBuds(model)),
+            Protocol::MdrV1 => {
+                step("Чтение версии Sony MDR v1");
+                Box::new(plugbay_protocols::sony::Xm5::open_v1(link.transport())?)
+            }
+            Protocol::MdrV2 => {
                 step("Чтение функций Sony MDR v2");
-                Box::new(plugbay_protocols::sony::Xm5::open(link.transport())?)
+                Box::new(plugbay_protocols::sony::Xm5::open_for(
+                    link.transport(),
+                    model,
+                )?)
             }
-            Model::CmfBuds2Pro => Box::new(B172::default()),
-            Model::NothingEar2 | Model::NothingEarA | Model::NothingEar2024 => {
-                Box::new(plugbay_protocols::drivers::Buds::nothing())
+            Protocol::NtLink(_) => {
+                let mut buds = Buds::new(model);
+                buds.activate(link.transport())?;
+                Box::new(buds)
             }
-            Model::CmfWatch2Pro => {
+            Protocol::GalaxyStandard | Protocol::GalaxyNew => {
+                Box::new(plugbay_protocols::galaxy::Galaxy(model))
+            }
+            Protocol::Soundcore => Box::new(plugbay_protocols::soundcore::profile(model)?),
+            Protocol::HeyMelody | Protocol::Rcsp | Protocol::EarFun => {
+                Box::new(plugbay_protocols::earbuds::Earbuds::new(model)?)
+            }
+            Protocol::Bose => Box::new(plugbay_protocols::bose::Bmap::open(
+                model,
+                link.transport(),
+            )?),
+            Protocol::Jbl | Protocol::Tozo => Box::new(plugbay_protocols::gatt::Headphones::open(
+                model,
+                link.transport(),
+            )?),
+            #[cfg(feature = "native")]
+            Protocol::UsbHid => Box::new(hid::Battery),
+            Protocol::Watch => {
                 step("Сопряжение: подтвердите запрос на часах");
                 let mut watch = Watch::pair(link.transport(), rand::random())?;
                 step("Синхронизация времени");
@@ -67,15 +96,23 @@ impl Session {
             }
             _ => return Err(io::ErrorKind::Unsupported.into()),
         };
-        Ok(Self { link, driver })
+        Ok(Self {
+            link,
+            driver,
+            usb: model == Model::UsbHeadset,
+        })
     }
     fn request(&mut self, op: Command) -> Result<Report> {
         if !self.driver.capabilities().supports(op) {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        self.driver
-            .execute(self.link.transport(), op)
-            .map_err(Into::into)
+        self.driver.execute(self.link.transport(), op).map_err(|e| {
+            if self.usb {
+                TransportError::Usb(e)
+            } else {
+                e.into()
+            }
+        })
     }
 }
 
@@ -127,16 +164,8 @@ impl DeviceManager {
             hub.snapshot.log(Event::System {
                 label: "Эмулятор запущен".into(),
             });
-            for (id, model) in [
-                ("mock-freebuds", Model::HuaweiFreeBuds5i),
-                ("mock-watch", Model::CmfWatch2Pro),
-                ("mock-cmf", Model::CmfBuds2Pro),
-                ("mock-xm5", Model::SonyXm5),
-                ("mock-ear2", Model::NothingEar2),
-                ("mock-ear-a", Model::NothingEarA),
-                ("mock-ear", Model::NothingEar2024),
-            ] {
-                let id = DeviceId(id.into());
+            for &(slug, model) in Model::CATALOG {
+                let id = DeviceId(format!("mock-{slug}"));
                 hub.register(id.clone(), model);
                 hub.connect(&id, &|_| {})?;
             }
@@ -191,7 +220,8 @@ impl DeviceManager {
             Model::NothingEar2 => [65, 61, 85],
             Model::NothingEarA => [97, 95, 52],
             Model::NothingEar2024 => [44, 42, 73],
-            _ => [62, 0, 0],
+            _ if model.single_cell() => [60, 0, 0],
+            _ => [80, 70, 90],
         };
         let b = &d.battery;
         let levels = [
@@ -211,7 +241,8 @@ impl DeviceManager {
             Link::Virtual(MockTransport::new(model, levels))
         } else {
             step(match model {
-                Model::CmfWatch2Pro => "Подключение BLE и поиск сервисов GATT",
+                Model::UsbHeadset => "Чтение USB HID через HeadsetControl",
+                _ if model.is_ble() => "Подключение BLE и поиск сервисов GATT",
                 _ if adapter::serial_service(model).is_ok() => {
                     "Поиск сервиса SDP и открытие канала RFCOMM"
                 }
@@ -355,7 +386,7 @@ impl DeviceManager {
             (Ok(found), Err(e)) => (found, Some(("BLE", e))),
             (Err(e), Ok(found)) => (found, Some(("Bluetooth Classic", e))),
             (Err(classic), Err(ble)) => {
-                self.snapshot.bluetooth = !self.sessions.is_empty();
+                self.snapshot.bluetooth = self.sessions.values().any(|s| !s.usb);
                 return Err(TransportError::Scan {
                     classic: Box::new(classic.into()),
                     ble: Box::new(ble.into()),
@@ -447,8 +478,32 @@ impl DeviceManager {
                     self.snapshot.scanning = true;
                     publish(&self.snapshot);
                     let scan = radio.scan();
+                    let usb = radio.usb();
                     self.snapshot.scanning = false;
-                    self.merge_scan(scan)?;
+                    let bluetooth = self.merge_scan(scan);
+                    match usb {
+                        Ok(devices) if !devices.is_empty() => {
+                            if let Err(error) = bluetooth {
+                                // Bluetooth can be powered down while a dongle is working.
+                                self.snapshot
+                                    .devices
+                                    .retain(|d| self.sessions.contains_key(&d.id));
+                                self.snapshot.error = Some(error.message());
+                                self.scan_warning = Some(("Bluetooth", error));
+                            }
+                            for (id, name) in devices {
+                                self.register(id.clone(), Model::UsbHeadset);
+                                self.device(&id)?.name = name;
+                            }
+                        }
+                        Ok(_) => bluetooth?,
+                        Err(e) => {
+                            bluetooth?;
+                            let err = TransportError::Usb(e);
+                            self.snapshot.error = Some(err.message());
+                            self.scan_warning = Some(("USB HID", err));
+                        }
+                    }
                 }
                 self.snapshot.log(Event::System {
                     label: format!(
@@ -676,12 +731,20 @@ mod tests {
     #[test]
     fn emulator_manager_contains_only_virtual_devices() {
         let mut hub = DeviceManager::new(true).unwrap();
-        assert_eq!(hub.snapshot.devices.len(), 7);
+        assert_eq!(hub.snapshot.devices.len(), Model::CATALOG.len());
         assert!(
             hub.snapshot
                 .devices
                 .iter()
                 .all(|device| device.id.0.starts_with("mock-"))
+        );
+        assert!(hub.radio.is_none());
+        hub.apply(Action::Scan).unwrap();
+        assert!(
+            hub.snapshot
+                .devices
+                .iter()
+                .all(|d| d.model != Model::UsbHeadset)
         );
         let id = hub.snapshot.devices[0].id.clone();
         hub.apply(Action::Level(id.clone(), 0, 3)).unwrap();

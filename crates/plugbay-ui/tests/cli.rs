@@ -23,7 +23,10 @@ fn json(args: &[&str]) -> Value {
 fn status_is_one_waybar_record() {
     let status = json(&["--mock", "status", "--json"]);
     assert_eq!(status["mock"], true);
-    assert_eq!(status["devices"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        status["devices"].as_array().unwrap().len(),
+        plugbay_core::DeviceModel::CATALOG.len()
+    );
     assert_eq!(status["text"], "Demo 82%");
     assert!(
         status["tooltip"]
@@ -46,7 +49,13 @@ fn all_anc_modes_and_invalid_input() {
     let state = json(&["--mock", "anc", "off", "--device", "mock-ear-a"]);
     assert_eq!(state["devices"][5]["anc"], "off");
     assert_eq!(state["devices"][0]["anc"], "on");
-    for id in ["mock-watch", "unknown"] {
+    for id in [
+        "mock-watch",
+        "mock-freeclip",
+        "mock-ch520",
+        "mock-buds-plus",
+        "unknown",
+    ] {
         assert!(
             !cli(&["--mock", "anc", "off", "--device", id])
                 .status

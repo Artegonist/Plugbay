@@ -3,9 +3,14 @@ use iced::widget::column;
 
 fn cells(d: &DeviceState) -> Vec<(&'static str, Option<u8>)> {
     let b = &d.battery;
-    match d.model {
-        Model::CmfWatch2Pro | Model::SonyXm5 => vec![("Заряд", b.device)],
-        _ => vec![("Левый", b.left), ("Правый", b.right), ("Кейс", b.case)],
+    if d.model.single_cell() || (b.device.is_some() && b.left.or(b.right).or(b.case).is_none()) {
+        vec![("Заряд", b.device)]
+    } else {
+        let mut cells = vec![("Левый", b.left), ("Правый", b.right)];
+        if d.model != Model::TozoNc9Pro {
+            cells.push(("Кейс", b.case));
+        }
+        cells
     }
 }
 fn section(p: Palette, name: &str, right: impl Into<View>) -> View {
@@ -112,7 +117,7 @@ impl App {
         } else {
             (
                 "Подключите устройство",
-                "Сначала подключите наушники в настройках Bluetooth или положите часы рядом с компьютером.",
+                "Подключите наушники по Bluetooth, вставьте USB-приёмник гарнитуры или положите часы рядом с компьютером.",
             )
         };
         let mut content = column![
@@ -178,6 +183,7 @@ impl App {
                             p,
                             choices
                                 .into_iter()
+                                .filter(|(_, mode)| d.capabilities.supports(Command::Anc(*mode)))
                                 .map(|(name, mode)| (
                                     name,
                                     Some(mode) == d.anc,
@@ -194,36 +200,28 @@ impl App {
                 let busy = self
                     .pending
                     .blocks(&Action::Request(d.id.clone(), Command::ReadEq));
-                let modes: &[(&str, Equalizer)] = if d.model == Model::CmfBuds2Pro {
-                    &[
-                        ("Dirac", Equalizer::Dirac),
-                        ("Поп", Equalizer::Pop),
-                        ("Рок", Equalizer::Rock),
-                        ("Классика", Equalizer::Classical),
-                        ("Электроника", Equalizer::Electronic),
-                        ("Вокал", Equalizer::Vocals),
-                    ]
-                } else {
-                    &[
-                        (
-                            if d.model == Model::SonyXm5 {
-                                "Выкл."
-                            } else {
-                                "Стандарт"
-                            },
-                            Equalizer::Default,
-                        ),
-                        ("Басы", Equalizer::Bass),
-                        ("Высокие", Equalizer::Treble),
-                    ]
+                let modes = d.model.presets();
+                let caption = |preset| match preset {
+                    Equalizer::Default if d.model.protocol() == plugbay_core::Protocol::MdrV2 => {
+                        "Выкл."
+                    }
+                    Equalizer::Default => "Стандарт",
+                    Equalizer::Treble => "Высокие",
+                    Equalizer::Bass => "Басы",
+                    Equalizer::Pop => "Поп",
+                    Equalizer::Rock => "Рок",
+                    Equalizer::Dirac => "Dirac",
+                    Equalizer::Electronic => "Электроника",
+                    Equalizer::Classical => "Классика",
+                    Equalizer::Vocals => "Вокал",
                 };
                 let mut presets = column![bold("Эквалайзер", 13, p.text)].spacing(8);
-                for group in modes.chunks(3) {
+                for group in modes.chunks(if modes.len() == 4 { 2 } else { 3 }) {
                     presets = presets.push(segments(
                         p,
                         group
                             .iter()
-                            .map(|&(s, n)| (s, Some(n) == d.eq, cmd(d, Command::Eq(n))))
+                            .map(|&n| (caption(n), Some(n) == d.eq, cmd(d, Command::Eq(n))))
                             .collect(),
                         busy,
                     ));
@@ -257,7 +255,8 @@ impl App {
                                 (!notify).then(|| Message::Notify(d.id.clone()))
                             )
                         ]
-                        .spacing(10),
+                        .spacing(10)
+                        .wrap(),
                     );
                 }
             }
@@ -296,13 +295,11 @@ impl App {
         content.into()
     }
     fn showcase(&self, p: Palette, d: &DeviceState, detail: bool) -> View {
-        let size = if self.narrow() {
-            128.
-        } else if detail {
-            304.
-        } else {
-            302.
-        };
+        // Keep space for three legible segments, even just after the sidebar expands.
+        let room = self.content_width() - if self.narrow() { 32. } else { 48. };
+        let gap = if self.narrow() { 16. } else { 26. };
+        let art_width = ((room - gap) * 0.46).min(room - gap - 356.).max(140.);
+        let size = art_width.min(if detail { 304. } else { 302. });
         let mut left = column![self.visuals.art(d, size, detail)]
             .align_x(Center)
             .spacing(8);
@@ -311,7 +308,7 @@ impl App {
             let hint = row![
                 glyph(icon!("turn"), 18., p.muted),
                 txt(
-                    if self.narrow() {
+                    if art_width < 270. {
                         "Поворот мышью"
                     } else {
                         "Потяните для поворота"
@@ -357,36 +354,26 @@ impl App {
                     .padding([6, 8]),
                 );
             }
-            let actions: View = if self.narrow() {
+            let actions: View = if art_width < 270. {
                 let mut layout = column![hint].align_x(Center).spacing(2);
                 if let Some(action) = action {
                     layout = layout.push(action);
                 }
                 layout.into()
             } else {
-                let mut layout = row![hint].align_y(Center);
+                let mut layout = row![hint].spacing(6).align_y(Center);
                 if let Some(action) = action {
                     layout = layout.push(action);
                 }
-                container(layout).center_y(30).into()
+                layout.into()
             };
             left = left.push(actions);
         }
         let controls = self.controls(p, d, detail);
-        if self.narrow() {
-            row![left.width(140), container(controls).width(Fill)]
-                .spacing(16)
-                .align_y(Center)
-                .into()
-        } else {
-            row![
-                left.width(FillPortion(10)),
-                container(controls).width(FillPortion(11))
-            ]
-            .spacing(26)
+        row![left.width(art_width), container(controls).width(Fill)]
+            .spacing(gap)
             .align_y(Center)
             .into()
-        }
     }
     pub(super) fn overview(&self, p: Palette) -> View {
         let Some(d) = self.current() else {
@@ -495,6 +482,8 @@ impl App {
             "Подключение",
             if self.demo {
                 "Локальный эмулятор"
+            } else if d.model == Model::UsbHeadset {
+                "USB-приёмник"
             } else {
                 PLATFORM
             },
@@ -541,9 +530,7 @@ impl App {
                             txt(percent(value), 13, p.text)
                         ],
                         if busy {
-                            container(txt("Ожидаем ответ…", 12, p.muted))
-                                .height(16)
-                                .into()
+                            txt("Ожидаем ответ…", 12, p.muted)
                         } else {
                             gauge(p, d, i, value)
                         }
@@ -591,7 +578,7 @@ impl App {
                     (!busy).then(|| Message::Do(Action::Simulate(d.id.clone(), scenario))),
                 ));
             }
-            content = content.push(actions);
+            content = content.push(actions.wrap());
         } else {
             content = content.push(self.connect(p, d));
         }
@@ -632,7 +619,7 @@ impl App {
         let mut mode = vec![line(
             p,
             "Режим эмулятора",
-            "Семь виртуальных устройств без доступа к Bluetooth. Выбор сохранится после перезапуска.",
+            "Виртуальные устройства без доступа к Bluetooth и USB. Выбор сохранится после перезапуска.",
             toggle(p, self.demo, Message::Demo),
         )];
         if self.demo {
@@ -665,14 +652,14 @@ impl App {
             line(
                 p,
                 "Эмулятор включён",
-                "Для поиска реальных устройств переключитесь на Bluetooth.",
-                control(p, "Включить Bluetooth-режим", false, Message::Demo),
+                "Для поиска Bluetooth и USB отключите эмулятор.",
+                control(p, "Отключить эмулятор", false, Message::Demo),
             )
         } else {
             line(
                 p,
                 "Поиск поблизости",
-                "Сопрягите наушники в системе. При подключении часов подтвердите запрос на их экране.",
+                "Сопрягите наушники в системе или вставьте USB-приёмник. Запрос на часах подтвердите на их экране.",
                 control(
                     p,
                     if searching {

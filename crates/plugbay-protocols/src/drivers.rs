@@ -3,7 +3,8 @@ use crate::{
     Result, check, cmf_watch as w, huawei_freebuds as h, invalid, nothing_cmf_buds as c, percent,
 };
 use plugbay_core::{
-    BatteryInfo, Command, DeviceCapabilities, Equalizer, NoiseControlMode as Mode, Report,
+    BatteryInfo, Command, DeviceCapabilities, DeviceModel as Model, Equalizer,
+    NoiseControlMode as Mode, Report,
 };
 use std::io;
 
@@ -11,6 +12,10 @@ use std::io;
 pub trait Transport {
     fn write(&mut self, frame: &[u8]) -> Result<()>;
     fn read(&mut self) -> Result<Vec<u8>>;
+    /// Allow a hardware setting to settle on the worker. Simulated peers settle immediately.
+    fn settle(&mut self, delay: std::time::Duration) {
+        std::thread::sleep(delay);
+    }
 }
 
 pub trait DeviceDriver {
@@ -21,28 +26,39 @@ pub trait DeviceDriver {
 fn unsupported() -> io::Error {
     io::Error::from(io::ErrorKind::Unsupported)
 }
-fn audio() -> DeviceCapabilities {
-    DeviceCapabilities {
-        battery: true,
-        anc: true,
-        equalizer: true,
-        ..Default::default()
+pub fn huawei_eq(model: Model, preset: Equalizer) -> Result<u8> {
+    use Equalizer::*;
+    if !model.presets().contains(&preset) {
+        return Err(unsupported());
     }
-}
-
-pub fn eq_code(preset: Equalizer) -> Result<u8> {
-    Ok(match preset {
-        Equalizer::Default => 0,
-        Equalizer::Bass => 1,
-        Equalizer::Treble => 2,
+    Ok(match (model, preset) {
+        (
+            Model::HuaweiFreeBuds7
+            | Model::HuaweiFreeClip
+            | Model::HuaweiFreeBudsPro3
+            | Model::HuaweiFreeBudsPro4
+            | Model::HuaweiFreeBudsPro5,
+            Default,
+        ) => 5,
+        (Model::HuaweiFreeClip | Model::HuaweiFreeBudsPro3 | Model::HuaweiFreeBudsPro4, Bass) => 1,
+        (Model::HuaweiFreeClip | Model::HuaweiFreeBudsPro3 | Model::HuaweiFreeBudsPro4, Treble) => {
+            2
+        }
+        (_, Default) => 1,
+        (_, Bass) => 2,
+        (_, Treble) => 3,
+        (_, Vocals) => 9,
+        (_, Classical) => 0xc9,
         _ => return Err(unsupported()),
     })
 }
-pub fn eq(code: u8) -> Result<Equalizer> {
-    [Equalizer::Default, Equalizer::Bass, Equalizer::Treble]
-        .get(usize::from(code))
+pub fn huawei_preset(model: Model, code: u8) -> Result<Equalizer> {
+    model
+        .presets()
+        .iter()
         .copied()
-        .ok_or_else(invalid)
+        .find(|p| huawei_eq(model, *p).ok() == Some(code))
+        .ok_or_else(unsupported)
 }
 pub fn huawei_mode(mode: Mode) -> u8 {
     match mode {
@@ -59,12 +75,31 @@ pub fn cmf_mode(mode: Mode) -> u8 {
     }
 }
 
-pub struct FreeBuds;
+pub struct FreeBuds(pub Model);
 impl DeviceDriver for FreeBuds {
     fn capabilities(&self) -> DeviceCapabilities {
-        audio()
+        DeviceCapabilities {
+            battery: true,
+            anc: !matches!(
+                self.0,
+                Model::HuaweiFreeBuds3
+                    | Model::HuaweiFreeBudsSe
+                    | Model::HuaweiFreeBudsSe2
+                    | Model::HuaweiFreeBudsSe3
+                    | Model::HuaweiFreeClip
+                    | Model::HuaweiFreeClip2
+                    | Model::HonorEarbuds3Pro
+                    | Model::HonorEarbudsX10Pro
+                    | Model::HuaweiFreeLacePro
+            ),
+            equalizer: !self.0.presets().is_empty(),
+            ..Default::default()
+        }
     }
     fn execute(&mut self, link: &mut dyn Transport, op: Command) -> Result<Report> {
+        if !self.capabilities().supports(op) {
+            return Err(unsupported());
+        }
         let (cmd, fields): (u16, &[u8]) = match op {
             Command::Battery => (h::BATTERY, &[1, 2, 3]),
             Command::ReadAnc | Command::Anc(_) => (h::ANC, &[1, 2]),
@@ -81,7 +116,7 @@ impl DeviceDriver for FreeBuds {
                 )],
             )?)?;
         } else if let Command::Eq(preset) = op {
-            link.write(&h::frame(h::SET_EQ, &[(1, &[eq_code(preset)? + 1])])?)?;
+            link.write(&h::frame(h::SET_EQ, &[(1, &[huawei_eq(self.0, preset)?])])?)?;
         }
         let tags: Vec<_> = fields.iter().map(|&tag| (tag, &[][..])).collect();
         link.write(&h::frame(cmd, &tags)?)?;
@@ -92,7 +127,21 @@ impl DeviceDriver for FreeBuds {
                 continue;
             }
             return match cmd {
-                h::BATTERY => Ok(Report::Battery(packet.battery()?)),
+                h::BATTERY => {
+                    let mut b = packet.battery()?;
+                    // Docked earbuds on SE 2/3 report zero while the pair retains its level.
+                    if matches!(self.0, Model::HuaweiFreeBudsSe2 | Model::HuaweiFreeBudsSe3) {
+                        b.left = b.left.filter(|n| *n != 0);
+                        b.right = b.right.filter(|n| *n != 0);
+                    }
+                    if self.0.single_cell() {
+                        b = BatteryInfo {
+                            device: Some(b.device.or(b.left).ok_or_else(invalid)?),
+                            ..Default::default()
+                        };
+                    }
+                    Ok(Report::Battery(b))
+                }
                 h::ANC => {
                     let [_, mode] = packet.get(1)? else {
                         return Err(invalid());
@@ -103,7 +152,7 @@ impl DeviceDriver for FreeBuds {
                     let [preset] = packet.get(2)? else {
                         return Err(invalid());
                     };
-                    Ok(Report::Eq(eq(preset.wrapping_sub(1))?))
+                    Ok(Report::Eq(huawei_preset(self.0, *preset)?))
                 }
             };
         }
@@ -111,18 +160,35 @@ impl DeviceDriver for FreeBuds {
     }
 }
 
-#[derive(Default)]
 pub struct Buds {
+    model: Model,
     seq: u8,
     tuning: c::Tuning,
 }
 pub type B172 = Buds;
+impl Default for Buds {
+    fn default() -> Self {
+        Self::new(Model::CmfBuds2Pro)
+    }
+}
 impl Buds {
     pub fn nothing() -> Self {
+        Self::new(Model::NothingEar2024)
+    }
+    pub fn new(model: Model) -> Self {
         Self {
-            tuning: c::Tuning::Nothing,
-            ..Default::default()
+            model,
+            seq: 0,
+            tuning: if model.listening_modes() {
+                c::Tuning::Cmf
+            } else {
+                c::Tuning::Nothing
+            },
         }
+    }
+    // Some NT Link firmware ignores state requests until the first device-info query.
+    pub fn activate(&mut self, link: &mut dyn Transport) -> Result<()> {
+        self.send(link, c::INFO, &[])
     }
     fn send(&mut self, link: &mut dyn Transport, cmd: u16, data: &[u8]) -> Result<()> {
         self.seq = self.seq.wrapping_add(1).max(1);
@@ -131,9 +197,17 @@ impl Buds {
 }
 impl DeviceDriver for Buds {
     fn capabilities(&self) -> DeviceCapabilities {
-        audio()
+        DeviceCapabilities {
+            battery: true,
+            anc: !matches!(self.model, Model::NothingEarOpen | Model::NothingEarStick),
+            equalizer: !self.model.presets().is_empty(),
+            ..Default::default()
+        }
     }
     fn execute(&mut self, link: &mut dyn Transport, op: Command) -> Result<Report> {
+        if !self.capabilities().supports(op) {
+            return Err(unsupported());
+        }
         let (read_eq, set_eq) = self.tuning.commands();
         let cmd = match op {
             Command::Battery => c::BATTERY,
@@ -152,6 +226,10 @@ impl DeviceDriver for Buds {
         self.send(link, cmd, &[])?;
         for _ in 0..12 {
             let raw = link.read()?;
+            // Unsolicited 0x0300 notifications have no CRC. Never accept them as replies.
+            if raw.starts_with(&[0x55, 0, 3]) {
+                continue;
+            }
             let (opcode, seq, data) = c::Profile::Modbus.parse(&raw)?;
             if opcode != cmd & 0x7fff || seq != self.seq {
                 continue;

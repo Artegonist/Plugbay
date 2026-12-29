@@ -14,6 +14,7 @@ pub enum TransportError {
     Disconnected(io::Error),
     Unsupported(io::Error),
     Other(io::Error),
+    Usb(io::Error),
     Scan { classic: Box<Self>, ble: Box<Self> },
 }
 
@@ -60,6 +61,12 @@ impl TransportError {
             Self::DeviceNotFound(_) => "Устройство не найдено. Повторите поиск",
             Self::Disconnected(_) => "Соединение с устройством закрыто",
             Self::Unsupported(_) => "Операция не поддерживается",
+            Self::Usb(e) => match e.kind() {
+                io::ErrorKind::NotFound => "USB-гарнитура не найдена. Повторите поиск",
+                io::ErrorKind::TimedOut => "HeadsetControl не ответил за 5 секунд",
+                io::ErrorKind::PermissionDenied => "Нет доступа к USB-гарнитуре",
+                _ => "Не удалось прочитать данные USB через HeadsetControl",
+            },
             Self::Other(_) => "Ошибка Bluetooth. Проверьте адаптер и системную службу Bluetooth",
             Self::Scan { classic, ble } => {
                 return format!(
@@ -75,7 +82,8 @@ impl TransportError {
     pub(crate) fn link_lost(&self) -> bool {
         matches!(
             self,
-            Self::Disconnected(_)
+            Self::Usb(_)
+                | Self::Disconnected(_)
                 | Self::AdapterOff(_)
                 | Self::AdapterUnavailable(_)
                 | Self::DeviceNotFound(_)
@@ -110,6 +118,7 @@ impl TransportError {
             | Self::DeviceNotFound(e)
             | Self::Disconnected(e)
             | Self::Unsupported(e)
+            | Self::Usb(e)
             | Self::Other(e) => match e.get_ref() {
                 Some(cause) => cause,
                 None => e,

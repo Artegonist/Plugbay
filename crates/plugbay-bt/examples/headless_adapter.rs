@@ -7,15 +7,9 @@ use plugbay_bt::{
 use plugbay_core::{Command, DeviceId, DeviceModel};
 use std::io;
 
-const MODELS: [DeviceModel; 7] = [
-    DeviceModel::HuaweiFreeBuds5i,
-    DeviceModel::CmfBuds2Pro,
-    DeviceModel::CmfWatch2Pro,
-    DeviceModel::SonyXm5,
-    DeviceModel::NothingEar2,
-    DeviceModel::NothingEarA,
-    DeviceModel::NothingEar2024,
-];
+fn models() -> impl Iterator<Item = DeviceModel> {
+    DeviceModel::CATALOG.iter().map(|&(_, model)| model)
+}
 
 struct DemoAdapter;
 
@@ -25,10 +19,9 @@ fn id(model: DeviceModel) -> DeviceId {
 
 impl RadioAdapter for DemoAdapter {
     fn scan(&mut self) -> Scan {
-        let (classic, ble): (Vec<_>, Vec<_>) = MODELS
-            .into_iter()
+        let (classic, ble): (Vec<_>, Vec<_>) = models()
             .map(|model| (id(model), model))
-            .partition(|(_, model)| *model != DeviceModel::CmfWatch2Pro);
+            .partition(|(_, model)| !model.is_ble());
         Scan {
             classic: Ok(classic),
             ble: Ok(ble),
@@ -36,7 +29,7 @@ impl RadioAdapter for DemoAdapter {
     }
 
     fn open(&mut self, device: &DeviceId, model: DeviceModel) -> io::Result<Box<dyn Transport>> {
-        if !MODELS.contains(&model) || *device != id(model) {
+        if !models().any(|m| m == model) || *device != id(model) {
             return Err(io::ErrorKind::NotFound.into());
         }
         // Replace this with one OS link. The shared worker keeps the drivers.
@@ -51,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     };
     run(Action::Scan)?;
-    for model in MODELS {
+    for model in models() {
         run(Action::Connect(id(model)))?;
         run(Action::Request(id(model), Command::Battery))?;
     }

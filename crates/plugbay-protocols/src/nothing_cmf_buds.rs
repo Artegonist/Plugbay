@@ -4,6 +4,7 @@ use plugbay_core::{BatteryInfo, Equalizer, NoiseControlMode as Mode};
 pub const FAMILY: &str = "B172";
 pub const PREFIX: u8 = 0x55;
 pub const SERVICE: u128 = 0xaeac4a03_dff5_498f_843a_34487cf133eb;
+pub const INFO: u16 = 0xc006;
 pub const BATTERY: u16 = 0xc007;
 pub const ANC: u16 = 0xc01e;
 pub const SET: u16 = 0xf00f;
@@ -106,7 +107,10 @@ impl Profile {
     pub fn parse(self, a: &[u8]) -> Result<(u16, u8, &[u8])> {
         check(
             a.len() >= 10
-                && a[..3] == [PREFIX, 0x60, 1]
+                && matches!(
+                    a[..3],
+                    [PREFIX, 0x60, 1] | [PREFIX, 0x20, 1 | 3] | [PREFIX, 0x60, 6]
+                )
                 && a[6] == 0
                 && a.len() == 10 + a[5] as usize,
         )?;

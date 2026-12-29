@@ -25,6 +25,10 @@ const SCREENS: &[(&str, Page, &str, Mode)] = &[
     ("compact", Page::Details, "freebuds", Mode::Dark),
     ("compact-cmf", Page::Details, "cmf", Mode::Light),
     ("compact-watch", Page::Details, "watch", Mode::Dark),
+    ("compact-add", Page::Add, "cmf", Mode::Light),
+    ("compact-overview", Page::Overview, "cmf", Mode::Dark),
+    ("medium-cmf", Page::Details, "cmf", Mode::Dark),
+    ("sidebar-watch", Page::Details, "watch", Mode::Light),
     ("empty-search", Page::Devices, "freebuds", Mode::Light),
     (
         "compact-empty-search",
@@ -54,9 +58,24 @@ const POSTERS: &[(&str, &str, Finish)] = &[
     ("ear2", "ear2", Finish::Graphite),
     ("ear-a", "ear-a", Finish::Graphite),
     ("ear", "ear", Finish::Graphite),
+    ("cmf-pair", "cmf-pro", Finish::Graphite),
+    ("galaxy", "buds2-pro", Finish::Graphite),
+    ("blade", "buds3-pro", Finish::Graphite),
+    ("buds", "liberty-5", Finish::Graphite),
+    ("neckband", "freelace-pro", Finish::Graphite),
+    ("clip", "freeclip", Finish::Graphite),
+    ("headset", "q30", Finish::Graphite),
     ("watch-graphite", "watch", Finish::Graphite),
     ("watch-ash", "watch", Finish::Ash),
     ("watch-orange", "watch", Finish::Orange),
+];
+const CMF_POSES: &[(&str, f32, f32)] = &[
+    ("cmf-closed", 0., 0.),
+    ("cmf-seated", 0.31, 0.),
+    ("cmf-lift", 0.57, 0.),
+    ("cmf-closing", 0.81, -26.),
+    ("cmf-open", 1., 0.),
+    ("cmf-side", 1., 70.),
 ];
 // Freeze the actual widget at hinge positions and orbit angles for geometry QA.
 const LID_POSES: &[(&str, f32, f32)] = &[
@@ -84,16 +103,22 @@ impl App {
             return Task::none();
         }
         let posters = std::env::var_os("PLUGBAY_POSTERS").is_some();
-        let poses = std::env::var_os("PLUGBAY_LID_POSES").is_some();
+        let shots = std::env::var_os("PLUGBAY_LID_POSES");
+        let poses = shots.is_some();
+        let (subject, sequence) = if shots.as_deref() == Some(std::ffi::OsStr::new("cmf")) {
+            ("cmf", CMF_POSES)
+        } else {
+            ("freebuds", LID_POSES)
+        };
         match step {
             Step::Show(id, i) => {
                 let (page, model, theme, finish) = if poses {
-                    let Some(&(_, phase, angle)) = LID_POSES.get(i) else {
+                    let Some(&(_, phase, angle)) = sequence.get(i) else {
                         return iced::exit();
                     };
                     self.visuals.enabled = false;
                     self.visuals.capture_pose = Some((phase, angle));
-                    (Page::Details, "freebuds", Mode::Light, Finish::Graphite)
+                    (Page::Details, subject, Mode::Light, Finish::Graphite)
                 } else if posters {
                     let Some(&(_, model, finish)) = POSTERS.get(i / 2) else {
                         return iced::exit();
@@ -124,6 +149,10 @@ impl App {
                 }
                 let size = if name.starts_with("compact") {
                     Size::new(640., 520.)
+                } else if name == "medium-cmf" {
+                    Size::new(835., 520.)
+                } else if name == "sidebar-watch" {
+                    Size::new(960., 520.)
                 } else {
                     Size::new(WIDTH, HEIGHT)
                 };
@@ -178,7 +207,7 @@ impl App {
                 let dest = directory().unwrap();
                 std::fs::create_dir_all(&dest).unwrap();
                 let name = if poses {
-                    LID_POSES[i].0.to_string()
+                    sequence[i].0.to_string()
                 } else if posters {
                     format!("{}-{}", POSTERS[i / 2].0, i % 2)
                 } else {

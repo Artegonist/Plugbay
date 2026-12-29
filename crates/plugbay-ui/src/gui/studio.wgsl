@@ -48,10 +48,15 @@ fn softbox(r: vec3f, direction: vec3f, axis: vec3f, size: vec2f, blur: f32) -> f
         case 10,11,14: { coat=vec4f(mix(vec3f(.285,.29,.31),vec3f(.80,.80,.785),silver),.61); }
         case 12: { coat=vec4f(scene.strap.rgb,.23); }
         case 13: { return vec4f(dial*1.32+vec3f(.008,.01,.014)*max(.0,n.y+.5),1.); }
-        case 15,16: { coat=vec4f(1.,.355,.075,.53); }
-        case 17: { coat=vec4f(.53,.12,.03,.64); }
-        case 18: { coat=vec4f(.99,.39,.13,.24); }
-        case 19: { coat=vec4f(.51,.11,.04,.21); }
+        case 15: { coat=vec4f(1.,.355,.075,.53); }
+        case 16: { coat=vec4f(1.,.323,.155,.36); }
+        case 17: { coat=vec4f(.76,.17,.097,.3); }
+        case 18: { coat=vec4f(.96,.28,.125,.17); }
+        case 29: { coat=vec4f(.94,.296,.151,.27); }
+        case 30: { coat=vec4f(.67,.675,.675,.59); }
+        case 31: { coat=vec4f(1.,.595,.48,.26); }
+        case 32: { coat=vec4f(.38,.36,.52,.56); }
+        case 33: { coat=vec4f(.19,.47,.89,.5); }
         case 20: { coat=vec4f(.21,.22,.235,.18); }
         case 21: { coat=vec4f(.36,.37,.39,.72); }
         case 22: { coat=vec4f(.28,.295,.317,.28); }

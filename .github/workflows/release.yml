@@ -55,14 +55,14 @@ jobs:
           cargo build --release --locked -p plugbay-ui --target aarch64-apple-darwin
           mkdir -p target/release
           cp target/aarch64-apple-darwin/release/plugbay target/release/plugbay
-          packaging/macos/package.sh
+          VERSION="${VERSION#v}" packaging/macos/package.sh
       - name: Build and package Linux archive
         if: matrix.platform == 'linux'
         env:
           VERSION: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           cargo build --release --locked -p plugbay-ui
-          packaging/linux/package.sh '${{ matrix.arch }}'
+          VERSION="${VERSION#v}" packaging/linux/package.sh '${{ matrix.arch }}'
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}-${{ matrix.arch }}
@@ -105,7 +105,7 @@ jobs:
             echo "Tag $tag does not exist. This workflow never creates version tags." >&2
             exit 1
           fi
-          sha256sum dist/Plugbay-* > dist/SHA256SUMS.txt
+          (cd dist && sha256sum Plugbay-* > SHA256SUMS.txt)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Create or update only a draft prerelease
         env:

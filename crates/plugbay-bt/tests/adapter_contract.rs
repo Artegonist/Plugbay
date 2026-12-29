@@ -43,7 +43,7 @@ impl Transport for Link {
     }
     fn read(&mut self) -> io::Result<Vec<u8>> {
         self.reads += 1;
-        if self.fail_refresh && self.reads > 3 {
+        if self.fail_refresh && self.reads > 4 {
             return Err(io::ErrorKind::TimedOut.into());
         }
         self.peer.read()
@@ -181,41 +181,69 @@ fn all_profiles_survive_a_round_trip_without_cross_talk() {
     };
     run(Action::Scan);
     let initial = worker.store.snapshot();
-    assert_eq!(initial.devices.len(), 7);
+    assert_eq!(initial.devices.len(), DeviceModel::CATALOG.len());
+    // Levels representable even by headsets which report in fifths.
+    let level = |i: usize| (i % 5 + 1) as u8 * 20;
     for (i, d) in initial.devices.iter().enumerate() {
         let id = d.id.clone();
+        assert_eq!(d.model, DeviceModel::CATALOG[i].1);
+        assert_eq!(d.model.single_cell(), d.battery.left.is_none());
+        assert_eq!(d.capabilities.anc, d.anc.is_some());
+        assert_eq!(d.capabilities.equalizer, d.eq.is_some());
         run(Action::Disconnect(id.clone()));
         run(Action::Connect(id.clone()));
-        run(Action::Level(id.clone(), 0, i as u8));
+        run(Action::Level(id.clone(), 0, level(i)));
         if d.capabilities.watch {
-            run(Action::Request(id, Command::Notify(123)));
-        } else {
-            let eq = if d.model == DeviceModel::CmfBuds2Pro {
-                Equalizer::Pop
-            } else {
-                Equalizer::Treble
-            };
-            run(Action::Request(id.clone(), Command::Eq(eq)));
-            run(Action::Request(
-                id,
-                Command::Anc(NoiseControlMode::Transparency),
-            ));
+            run(Action::Request(id.clone(), Command::Notify(123)));
+        }
+        if d.capabilities.equalizer {
+            for &preset in d.model.presets() {
+                run(Action::Request(id.clone(), Command::Eq(preset)));
+                assert_eq!(worker.store.snapshot().devices[i].eq, Some(preset));
+            }
+        }
+        if d.capabilities.anc {
+            for mode in [
+                NoiseControlMode::On,
+                NoiseControlMode::Off,
+                NoiseControlMode::Transparency,
+            ] {
+                let op = Command::Anc(mode);
+                if d.capabilities.supports(op) {
+                    run(Action::Request(id.clone(), op));
+                    assert_eq!(worker.store.snapshot().devices[i].anc, Some(mode));
+                } else {
+                    assert!(matches!(
+                        worker
+                            .send(Action::Request(id.clone(), op))
+                            .unwrap()
+                            .blocking_recv()
+                            .unwrap(),
+                        Err(TransportError::Unsupported(_))
+                    ));
+                }
+            }
         }
     }
     run(Action::Refresh);
     for (i, d) in worker.store.snapshot().devices.iter().enumerate() {
-        assert_eq!(d.battery.left.or(d.battery.device), Some(i as u8));
-        if d.capabilities.anc {
-            assert_eq!(d.anc, Some(NoiseControlMode::Transparency));
-            assert_eq!(
-                d.eq,
-                Some(if d.model == DeviceModel::CmfBuds2Pro {
-                    Equalizer::Pop
+        assert_eq!(d.battery.left.or(d.battery.device), Some(level(i)));
+        assert_eq!(
+            d.anc,
+            d.capabilities
+                .anc
+                .then_some(if d.model == DeviceModel::BoseQc35 {
+                    NoiseControlMode::Off
                 } else {
-                    Equalizer::Treble
+                    NoiseControlMode::Transparency
                 })
-            );
-        }
+        );
+        assert_eq!(
+            d.eq,
+            d.capabilities
+                .equalizer
+                .then(|| *d.model.presets().last().unwrap())
+        );
     }
 }
 
@@ -280,4 +308,99 @@ fn command_queue_rejects_overflow_and_accepts_work_after_drain() {
         .blocking_recv()
         .unwrap()
         .unwrap();
+}
+
+#[cfg(feature = "native")]
+mod usb {
+    use super::*;
+    use plugbay_bt::DeviceManager;
+    enum Discovery {
+        UsbOnly,
+        UsbFailed,
+        MissingHelper,
+    }
+    struct Radio(Discovery);
+    struct Headset(usize);
+    impl Transport for Headset {
+        fn write(&mut self, _: &[u8]) -> io::Result<()> {
+            panic!("battery bridge is read-only")
+        }
+        fn read(&mut self) -> io::Result<Vec<u8>> {
+            self.0 += 1;
+            match self.0 {
+                1 => Ok(vec![]),
+                2 => Ok(vec![0]),
+                _ => Err(io::ErrorKind::NotFound.into()),
+            }
+        }
+    }
+    impl RadioAdapter for Radio {
+        fn scan(&mut self) -> Scan {
+            match self.0 {
+                Discovery::UsbOnly => Scan {
+                    classic: Err(io::ErrorKind::NetworkDown.into()),
+                    ble: Err(io::ErrorKind::NetworkDown.into()),
+                },
+                _ => Scan {
+                    classic: Ok(vec![(id(), DeviceModel::SonyXm5)]),
+                    ble: Ok(vec![]),
+                },
+            }
+        }
+        fn usb(&mut self) -> io::Result<Vec<(DeviceId, String)>> {
+            match self.0 {
+                Discovery::UsbOnly => Ok(vec![(DeviceId("usb:1038:12ad".into()), "Arctis".into())]),
+                Discovery::UsbFailed => Err(io::ErrorKind::PermissionDenied.into()),
+                Discovery::MissingHelper => Ok(vec![]),
+            }
+        }
+        fn open(&mut self, _: &DeviceId, model: DeviceModel) -> io::Result<Box<dyn Transport>> {
+            assert_eq!(model, DeviceModel::UsbHeadset);
+            Ok(Box::new(Headset(0)))
+        }
+    }
+    #[test]
+    fn usb_works_with_bluetooth_off_and_reports_unplug() {
+        let mut hub = DeviceManager::with_adapter(Radio(Discovery::UsbOnly));
+        hub.apply(Action::Scan).unwrap();
+        assert!(matches!(
+            hub.scan_warning(),
+            Some(("Bluetooth", TransportError::Scan { .. }))
+        ));
+        assert_eq!(hub.snapshot.devices[0].name, "Arctis");
+        let id = hub.snapshot.devices[0].id.clone();
+        hub.apply(Action::Connect(id.clone())).unwrap();
+        hub.apply(Action::Scan).unwrap();
+        assert!(!hub.snapshot.bluetooth);
+        assert_eq!(hub.snapshot.devices.len(), 1);
+        assert_eq!(hub.snapshot.devices[0].battery.device, None);
+        assert!(matches!(
+            hub.apply(Action::Request(id, Command::ReadAnc)),
+            Err(TransportError::Unsupported(_))
+        ));
+        hub.apply(Action::Refresh).unwrap();
+        assert_eq!(hub.snapshot.devices[0].battery.device, Some(0));
+        assert!(matches!(
+            hub.apply(Action::Refresh),
+            Err(TransportError::Usb(_))
+        ));
+        assert_eq!(hub.snapshot.devices[0].connection, Connection::Disconnected);
+    }
+    #[test]
+    fn bluetooth_survives_absent_or_failed_usb_helper() {
+        for mode in [Discovery::MissingHelper, Discovery::UsbFailed] {
+            let failed = matches!(mode, Discovery::UsbFailed);
+            let mut hub = DeviceManager::with_adapter(Radio(mode));
+            hub.apply(Action::Scan).unwrap();
+            assert!(hub.snapshot.bluetooth);
+            assert_eq!(hub.snapshot.devices[0].id, id());
+            assert_eq!(hub.snapshot.error.is_some(), failed);
+            if failed {
+                assert!(matches!(
+                    hub.scan_warning(),
+                    Some(("USB HID", TransportError::Usb(_)))
+                ));
+            }
+        }
+    }
 }

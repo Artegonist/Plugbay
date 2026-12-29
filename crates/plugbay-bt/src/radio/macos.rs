@@ -8,7 +8,6 @@ use objc2_io_bluetooth::{
     BluetoothHCIPowerState, IOBluetoothDevice as Device, IOBluetoothHostController,
     IOBluetoothRFCOMMChannel as Channel, IOBluetoothSDPUUID,
 };
-use plugbay_protocols::huawei_freebuds;
 use std::{
     ffi::c_void,
     sync::mpsc::{Receiver, SyncSender, sync_channel},
@@ -98,7 +97,7 @@ pub(super) fn scan() -> Result<Found> {
                     if let (Some(name), Some(address)) =
                         (device.nameOrAddress(), device.addressString())
                         && let Some(m) = model(&name.to_string())
-                        && m != Model::CmfWatch2Pro
+                        && !m.is_ble()
                     {
                         found.push((DeviceId(address.to_string()), m));
                     }
@@ -146,8 +145,8 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
             let delegate: Retained<Delegate> = msg_send![super(delegate), init];
             let device = Device::deviceWithAddressString(Some(&NSString::from_str(&id.0)))
                 .ok_or(ErrorKind::NotFound)?;
-            let port = if m == Model::HuaweiFreeBuds5i {
-                huawei_freebuds::CHANNEL
+            let port = if let Some(channel) = m.rfcomm_channel() {
+                channel
             } else {
                 sdp_port(&device, crate::adapter::serial_service(m)?)?
             };

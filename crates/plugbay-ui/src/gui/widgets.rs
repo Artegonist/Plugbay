@@ -147,7 +147,7 @@ pub(super) fn segments(p: Palette, options: Vec<(&str, bool, Message)>, busy: bo
             txt(name, 12, ink)
         })
         .center_x(Fill)
-        .center_y(26);
+        .padding([5, 3]);
         bar = bar.push(
             press(
                 p,

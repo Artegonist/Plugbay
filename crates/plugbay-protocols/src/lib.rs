@@ -1,9 +1,14 @@
 //! Pure packet codecs, shared by the host and simulator.
+pub mod bose;
 pub mod cmf_watch;
 pub mod drivers;
+pub mod earbuds;
+pub mod galaxy;
+pub mod gatt;
 pub mod huawei_freebuds;
 pub mod nothing_cmf_buds;
 pub mod sony;
+pub mod soundcore;
 pub use drivers::{DeviceDriver, Transport};
 pub type Result<T> = std::io::Result<T>;
 pub fn invalid() -> std::io::Error {

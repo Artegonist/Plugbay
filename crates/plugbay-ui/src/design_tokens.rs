@@ -3,7 +3,8 @@ use iced::{Color, color};
 pub const WIDTH: f32 = 1120.;
 pub const HEIGHT: f32 = 740.;
 pub const SIDEBAR: f32 = 218.;
-pub const COLLAPSED: f32 = 64.;
+// Keep the macOS traffic lights entirely on the sidebar side of the divider.
+pub const COLLAPSED: f32 = if cfg!(target_os = "macos") { 84. } else { 72. };
 pub const INTER: &str = "Inter";
 pub const MONO: &str = "IBM Plex Mono";
 macro_rules! palettes {

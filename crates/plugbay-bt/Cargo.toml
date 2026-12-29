@@ -7,12 +7,13 @@ license.workspace = true
 
 [features]
 default = ["native"]
-native = ["dep:btleplug", "dep:uuid", "dep:futures", "dep:bluer", "dep:bluez-async", "dep:objc2-io-bluetooth", "dep:objc2", "dep:objc2-foundation"]
+native = ["dep:serde_json", "dep:btleplug", "dep:uuid", "dep:futures", "dep:bluer", "dep:bluez-async", "dep:objc2-io-bluetooth", "dep:objc2", "dep:objc2-foundation"]
 
 [dependencies]
 plugbay-core.workspace = true
 plugbay-protocols = { path = "../plugbay-protocols" }
 tokio.workspace = true
+serde_json = { version = "1", optional = true }
 btleplug = { version = "0.11", optional = true }
 uuid = { version = "1", optional = true }
 futures = { version = "0.3", optional = true }
@@ -25,5 +26,6 @@ bluez-async = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-io-bluetooth = { version = "0.3.2", optional = true }
-objc2 = { version = "0.6", optional = true }
+# IOBluetooth exposes powerState as a signed int at runtime, unsigned in the SDK.
+objc2 = { version = "0.6", optional = true, features = ["relax-sign-encoding"] }
 objc2-foundation = { version = "0.3", optional = true }

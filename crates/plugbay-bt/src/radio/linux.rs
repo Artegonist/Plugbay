@@ -3,7 +3,6 @@ use bluer::{
     Session,
     rfcomm::{Profile, ProfileHandle, Role, SocketAddr, Stream},
 };
-use plugbay_protocols::huawei_freebuds;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const PLATFORM: &str = "Linux · BlueZ";
 
@@ -82,7 +81,7 @@ pub(super) fn scan() -> Result<Found> {
             if d.is_paired().await.map_err(bluez_error)?
                 && let Some(name) = d.name().await.map_err(bluez_error)?
                 && let Some(m) = model(&name)
-                && m != Model::CmfWatch2Pro
+                && !m.is_ble()
             {
                 found.push((DeviceId(address.to_string()), m));
             }
@@ -102,15 +101,8 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
     let (stream, profile) = wait(15, async {
         let session = Session::new().await.map_err(bluez_error)?;
         let adapter = powered_adapter(&session).await?;
-        if m == Model::HuaweiFreeBuds5i {
-            return Ok((
-                Stream::connect(SocketAddr {
-                    addr,
-                    channel: huawei_freebuds::CHANNEL,
-                })
-                .await?,
-                None,
-            ));
+        if let Some(channel) = m.rfcomm_channel() {
+            return Ok((Stream::connect(SocketAddr { addr, channel }).await?, None));
         }
         let d = adapter.device(addr).map_err(bluez_error)?;
         let uuid = Uuid::from_u128(crate::adapter::serial_service(m)?);

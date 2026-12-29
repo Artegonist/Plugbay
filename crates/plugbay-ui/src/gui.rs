@@ -8,7 +8,7 @@ use chrono::Local;
 use iced::{
     Alignment::Center,
     Color, Element, Font,
-    Length::{Fill, FillPortion},
+    Length::Fill,
     Point, Size, Subscription, Task, Theme as IcedTheme,
     font::Weight,
     keyboard, mouse,
@@ -154,15 +154,24 @@ fn select(d: &DeviceState) -> Message {
 fn percent(value: Option<u8>) -> String {
     value.map_or_else(|| "—".into(), |n| format!("{n}%"))
 }
-fn transport(d: &DeviceState) -> &'static str {
-    match d.model {
-        Model::CmfWatch2Pro => "BLE  ·  GATT FFF0",
-        Model::CmfBuds2Pro => "RFCOMM  ·  SDP B172",
-        Model::SonyXm5 => "RFCOMM  ·  Sony MDR v2",
-        Model::NothingEar2 => "RFCOMM  ·  SDP B155",
-        Model::NothingEarA => "RFCOMM  ·  SDP B162",
-        Model::NothingEar2024 => "RFCOMM  ·  SDP B171",
-        _ => "RFCOMM  ·  Канал 16",
+fn transport(d: &DeviceState) -> String {
+    use plugbay_core::Protocol::*;
+    match d.model.protocol() {
+        Watch => "BLE  ·  GATT FFF0".into(),
+        NtLink(product) => format!("RFCOMM  ·  NT Link {product}"),
+        MdrV1 => "RFCOMM  ·  Sony MDR v1".into(),
+        MdrV2 => "RFCOMM  ·  Sony MDR v2".into(),
+        Huawei(port) => format!("RFCOMM  ·  Канал {port}"),
+        GalaxyStandard | GalaxyNew => "RFCOMM  ·  Galaxy Buds".into(),
+        Soundcore => "RFCOMM  ·  Soundcore".into(),
+        HeyMelody => "RFCOMM  ·  HeyMelody".into(),
+        Rcsp => "RFCOMM  ·  RCSP".into(),
+        EarFun => "RFCOMM  ·  EarFun".into(),
+        Bose => "RFCOMM  ·  Bose BMAP".into(),
+        Jbl => "BLE  ·  JBL".into(),
+        Tozo => "BLE  ·  TOZO".into(),
+        UsbHid => "USB HID  ·  HeadsetControl".into(),
+        Reserved => "—".into(),
     }
 }
 fn when(t: u64) -> String {
@@ -388,7 +397,7 @@ impl App {
             Message::Width(w) => self.width = w,
             Message::Demo => {
                 if !self.demo && self.pending.any() {
-                    self.notice = Some("Дождитесь завершения операции Bluetooth".into());
+                    self.notice = Some("Дождитесь завершения операции с устройством".into());
                     return Task::none();
                 }
                 let demo = !self.demo;
@@ -471,7 +480,7 @@ impl App {
                                     Ok(Ok(())) => None,
                                     Ok(Err(err)) => Some(err.message()),
                                     Err(_) => Some(
-                                        "Обработчик Bluetooth остановлен. Перезапустите Plugbay"
+                                        "Обработчик устройств остановлен. Перезапустите Plugbay"
                                             .into(),
                                     ),
                                 };
@@ -486,7 +495,7 @@ impl App {
                             if error.kind() == std::io::ErrorKind::WouldBlock {
                                 "Очередь команд заполнена. Повторите действие"
                             } else {
-                                "Обработчик Bluetooth остановлен. Перезапустите приложение"
+                                "Обработчик устройств остановлен. Перезапустите приложение"
                             }
                             .into(),
                         )
@@ -504,8 +513,11 @@ impl App {
     fn compact(&self) -> bool {
         self.collapsed || self.width < 960.
     }
+    fn content_width(&self) -> f32 {
+        self.width - if self.compact() { COLLAPSED } else { SIDEBAR } - 1.
+    }
     fn narrow(&self) -> bool {
-        self.width < 820.
+        self.content_width() < 750.
     }
     fn current(&self) -> Option<&DeviceState> {
         self.state
@@ -525,7 +537,8 @@ impl App {
                 .into();
         }
         let p = self.theme.palette();
-        let mut body = column![].spacing(16).padding(24).width(Fill);
+        let inset = if self.narrow() { 16 } else { 24 };
+        let mut body = column![].spacing(16).padding(inset).width(Fill);
         if self.demo {
             body = body.push(
                 panel(
@@ -584,7 +597,7 @@ impl App {
         let compact = self.compact();
         let mut nav = column![]
             .spacing(3)
-            .padding([0, 10])
+            .padding([0., if compact { (COLLAPSED - 46.) / 2. } else { 10. }])
             .height(Fill)
             .width(if compact { COLLAPSED } else { SIDEBAR });
         let mut top = row![space().width(Fill)].align_y(Center);
@@ -617,7 +630,7 @@ impl App {
                 },
                 msg,
             )
-            .padding([8, if compact { 12 } else { 10 }])
+            .padding([8, 10])
             .width(Fill);
             if compact {
                 iced::widget::tooltip(
@@ -648,12 +661,15 @@ impl App {
             if !compact {
                 nav = nav.push(container(bold("Мои устройства", 12, p.muted)).padding([6, 10]));
             }
-            let mut list = column![].spacing(3);
+            // Reserve a gutter *outside* the buttons, including in the icon rail.
+            let mut list = column![].spacing(3).padding(iced::Padding::ZERO.right(6));
             for d in &self.state.devices {
                 let title = d.name.trim_start_matches("HUAWEI ");
-                let icon = match d.model {
-                    Model::CmfWatch2Pro => icon!("watch"),
-                    Model::SonyXm5 => icon!("headset"),
+                let icon = match d.model.form() {
+                    plugbay_core::Form::Watch => icon!("watch"),
+                    plugbay_core::Form::Headphones | plugbay_core::Form::Neckband => {
+                        icon!("headset")
+                    }
                     _ => icon!("buds"),
                 };
                 list = list.push(entry(
@@ -693,7 +709,7 @@ impl App {
                 if self.demo {
                     "Эмулятор"
                 } else {
-                    "Bluetooth"
+                    "Bluetooth и USB"
                 },
                 13,
                 p.secondary,
@@ -714,17 +730,12 @@ impl App {
     }
     fn toolbar(&self, p: Palette) -> View {
         let mut bar = row![].align_y(Center).spacing(10);
-        if self.compact() {
-            if cfg!(target_os = "macos") {
-                bar = bar.push(space().width(10));
-            }
-            if self.width >= 960. {
-                bar = bar.push(flat(
-                    p,
-                    glyph(icon!("sidebar"), 20., p.secondary),
-                    Message::Sidebar,
-                ));
-            }
+        if self.compact() && self.width >= 960. {
+            bar = bar.push(flat(
+                p,
+                glyph(icon!("sidebar"), 20., p.secondary),
+                Message::Sidebar,
+            ));
         }
         if matches!(self.page, Page::Details | Page::Add) {
             bar = bar.push(flat(
@@ -785,7 +796,11 @@ impl App {
                 Message::Search(String::new()),
             ));
         }
-        bar = bar.push(chip(field, p.well, 8.).width(208).padding([1, 8]));
+        bar = bar.push(
+            chip(field, p.well, 8.)
+                .width(if self.narrow() { 182 } else { 208 })
+                .padding([1, 8]),
+        );
         if self.page != Page::Add {
             bar = bar.push(flat(
                 p,
@@ -794,7 +809,10 @@ impl App {
             ));
         }
         column![
-            container(bar).center_y(56).padding([0, 20]).width(Fill),
+            container(bar)
+                .center_y(56)
+                .padding([0, if self.narrow() { 12 } else { 20 }])
+                .width(Fill),
             rule(p)
         ]
         .into()

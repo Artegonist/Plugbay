@@ -3,7 +3,7 @@
 use super::*;
 use glam::{Mat4, Vec3};
 use iced::{Point, time::Instant};
-use model::Pose;
+use model::{Art, Pose};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,7 +18,7 @@ impl Finish {
         match self {
             Self::Graphite => [0.22, 0.23, 0.25, 0.],
             Self::Ash => [0.77, 0.765, 0.735, 1.],
-            Self::Orange => [0.98, 0.34, 0.11, 0.],
+            Self::Orange => [0.99, 0.32, 0.13, 0.82],
         }
     }
 }
@@ -82,10 +82,10 @@ fn scale(mm: f32) -> Mat4 {
     Mat4::from_scale(Vec3::splat(2. / mm))
 }
 
-fn transforms(model: Model, phase: f32, angle: f32) -> [[f32; 16]; 4] {
+fn transforms(model: Art, phase: f32, angle: f32) -> [[f32; 16]; 4] {
     let orbit = ry(angle);
     let pose = match model {
-        Model::HuaweiFreeBuds5i => {
+        Art::Freebuds => {
             let lid = smooth(phase / 0.45);
             let lift = smooth((phase - 0.34) / 0.66);
             let turn = smooth((phase - 0.62) / 0.38);
@@ -107,29 +107,75 @@ fn transforms(model: Model, phase: f32, angle: f32) -> [[f32; 16]; 4] {
                 bud(1.),
             ]
         }
-        Model::CmfBuds2Pro | Model::NothingEar2 | Model::NothingEarA | Model::NothingEar2024 => {
+        Art::Cmf => {
+            let open = smooth(phase / 0.32) * (1. - smooth((phase - 0.67) / 0.33));
+            let lift = smooth((phase - 0.31) / 0.29);
+            let spread = smooth((phase - 0.53) / 0.47);
+            let view = scale(77. + 15. * spread + 37. * open) * orbit;
+            let case = view
+                * shift(0., spread * 4. - open * 17., -15. * spread)
+                * rx(-33. - 8. * open)
+                * rz(-13. + 9. * open);
+            let bud = |side: f32| {
+                let (x, y) = if side < 0. { (-10., -5.) } else { (5., 10.) };
+                let seated = Vec3::new(x, y, 3.5 + lift * 22.);
+                let front = Vec3::new(side * 12.5, -29. + side * 3., 26.);
+                let pos = seated.lerp(front, spread);
+                case * shift(pos.x, pos.y, pos.z)
+                    * rz(45. * (1. - spread) + (13. - side * 17.) * spread)
+                    * rx(-90. + 36. * spread)
+                    * rz(-side * 37. * spread)
+            };
+            [
+                case,
+                case * shift(0., 25.7, 0.) * rx(-102. * open),
+                bud(-1.),
+                bud(1.),
+            ]
+        }
+        Art::Ear2 | Art::EarA | Art::Ear => {
             let t = smooth(phase);
-            let offset = if model == Model::CmfBuds2Pro { 7. } else { 5. };
             let bud = |side: f32| {
                 scale(64.)
                     * orbit
                     * rx(-80.)
-                    * shift(side * (11. + 6. * t), 0., offset + side * 3. * t)
+                    * shift(side * (11. + 6. * t), 0., 5. + side * 3. * t)
                     * ry(side * (6. + 14. * t))
                     * rz(side * (55. - 21. * t))
             };
             [Mat4::IDENTITY, Mat4::IDENTITY, bud(-1.), bud(1.)]
         }
-        Model::CmfWatch2Pro => {
+        Art::Watch => {
             let view = scale(96.)
                 * orbit
-                * rz(-12.)
-                * rx(-22.)
-                * ry(-36. - (1. - smooth(phase)) * 35.)
+                * rz(-10.)
+                * rx(-16.)
+                * ry(-28. - (1. - smooth(phase)) * 35.)
                 * shift(0., 0., 20.);
             [view; 4]
         }
-        _ => {
+        Art::Buds | Art::CmfPair | Art::Blade | Art::Clip | Art::Galaxy => {
+            let t = smooth(phase);
+            let (span, gap, z, turn) = match model {
+                Art::Clip => (58., 14., -3., -22.),
+                Art::Galaxy => (53., 13.5, 0., -23.),
+                Art::Blade => (68., 16., 7., -24.),
+                _ => (70., 15., 8., 29.),
+            };
+            let bud = |side: f32| {
+                scale(span)
+                    * orbit
+                    * rx(-70.)
+                    * shift(side * (gap - 3. + 3. * t), 0., z + side * 2. * t)
+                    * ry(side * 10. * t)
+                    * rz(side * (turn + 40. * (1. - t)))
+            };
+            [Mat4::IDENTITY, Mat4::IDENTITY, bud(-1.), bud(1.)]
+        }
+        Art::Neckband => {
+            [scale(237.) * orbit * rx(-75.) * rz(-16. - 45. * (1. - smooth(phase))); 4]
+        }
+        Art::Sony | Art::Headset => {
             [scale(246.)
                 * orbit
                 * rx(-74.)
@@ -272,7 +318,7 @@ impl Visuals {
                 Motion::Reset(_) => {}
             }
         }
-        let model = d.model;
+        let model = Art::from(d.model);
         #[cfg(feature = "capture")]
         if let Some((frozen_phase, frozen_angle)) = self.capture_pose {
             phase = frozen_phase;

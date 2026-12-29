@@ -1,11 +1,12 @@
-//! Experimental WH-1000XM5 MDR v2 (table 1). Wire references and limitations:
-//! docs/sony.md. Never send v2 requests over a v1 or generic serial service.
+//! Sony MDR v1 and v2 (table 1). Wire references and limitations:
+//! docs/backend.md. Never send v2 requests over a v1 or generic serial service.
 use crate::{DeviceDriver, Result, Transport, check, invalid, percent};
 use plugbay_core::{
     BatteryInfo, Command, DeviceCapabilities, Equalizer, NoiseControlMode as Mode, Report,
 };
 use std::io::ErrorKind;
 
+pub const SERVICE_V1: u128 = 0x96cc203e_5068_46ad_b32d_e316f5e069ba;
 pub const SERVICE: u128 = 0x956c7b26_d49a_4ba8_b03f_b17d393cb6e2;
 pub const ACK: u8 = 1;
 pub const DATA: u8 = 12;
@@ -60,11 +61,29 @@ pub fn parse(wire: &[u8]) -> Result<(u8, u8, Vec<u8>)> {
 #[derive(Default)]
 pub struct Xm5 {
     seq: u8,
+    legacy: bool,
     battery: u8,
     capabilities: DeviceCapabilities,
 }
 impl Xm5 {
+    pub fn open_v1(t: &mut dyn Transport) -> Result<Self> {
+        let mut driver = Self {
+            legacy: true,
+            ..Self::default()
+        };
+        let info = driver.send(t, &[0, 0], Some(1))?;
+        check(info.len() == 4)?;
+        driver.capabilities = DeviceCapabilities {
+            battery: true,
+            anc: true,
+            ..Default::default()
+        };
+        Ok(driver)
+    }
     pub fn open(t: &mut dyn Transport) -> Result<Self> {
+        Self::open_for(t, plugbay_core::DeviceModel::SonyXm5)
+    }
+    pub fn open_for(t: &mut dyn Transport, model: plugbay_core::DeviceModel) -> Result<Self> {
         let mut driver = Self::default();
         let info = driver.send(t, &[0, 0], Some(1))?;
         check(info.len() >= 8)?;
@@ -83,8 +102,9 @@ impl Xm5 {
         driver.battery = if has(0x20) { 0 } else { 8 };
         driver.capabilities = DeviceCapabilities {
             battery: true,
-            anc: has(0x6b),
-            equalizer: has(0x50) || has(0x52) || has(0x57),
+            // CH520 replies to NCASM even though there is no physical noise control.
+            anc: model != plugbay_core::DeviceModel::SonyCh520 && has(0x6b),
+            equalizer: !model.presets().is_empty() && (has(0x50) || has(0x52) || has(0x57)),
             ..Default::default()
         };
         Ok(driver)
@@ -138,6 +158,23 @@ impl DeviceDriver for Xm5 {
                 Ok(Report::Battery(BatteryInfo {
                     device: Some(percent(level).ok_or_else(invalid)?),
                     ..Default::default()
+                }))
+            }
+            Command::ReadAnc | Command::Anc(_) if self.legacy => {
+                if let Command::Anc(mode) = op {
+                    let (effect, nc, level) = match mode {
+                        Mode::Off => (0, 0, 0),
+                        Mode::On => (0x11, 2, 0),
+                        Mode::Transparency => (0x11, 0, 20),
+                    };
+                    self.send(t, &[0x68, 2, effect, 1, nc, 1, 0, level], None)?;
+                }
+                let reply = self.send(t, &[0x66, 2], Some(0x67))?;
+                Ok(Report::Anc(match reply[..] {
+                    [_, _, 0, _, _, _, _, _] => Mode::Off,
+                    [_, _, 1, _, 1 | 2, _, _, _] => Mode::On,
+                    [_, _, 1, _, 0, _, _, _] => Mode::Transparency,
+                    _ => return Err(invalid()),
                 }))
             }
             Command::ReadAnc | Command::Anc(_) => {

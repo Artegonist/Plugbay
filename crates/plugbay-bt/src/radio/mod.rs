@@ -74,7 +74,7 @@ fn wait<T>(seconds: u64, work: impl Future<Output = Result<T>>) -> Result<T> {
 pub(super) struct Radio {
     // CoreBluetooth peripherals hold only a weak reference to their manager.
     adapter: Option<Adapter>,
-    watches: HashMap<DeviceId, Peripheral>,
+    peripherals: HashMap<DeviceId, (Model, Peripheral)>,
 }
 impl Radio {
     async fn powered_adapter(&self) -> Result<&Adapter> {
@@ -86,6 +86,9 @@ impl Radio {
     }
 }
 impl RadioAdapter for Radio {
+    fn usb(&mut self) -> Result<Vec<(DeviceId, String)>> {
+        crate::hid::scan()
+    }
     fn scan(&mut self) -> Scan {
         let classic = classic::scan();
         let ble = wait(12, async {
@@ -109,26 +112,33 @@ impl RadioAdapter for Radio {
             let mut found = HashMap::new();
             for peer in adapter.peripherals().await.map_err(ble_error)? {
                 if let Some(props) = peer.properties().await.map_err(ble_error)?
-                    && props.local_name.as_deref().and_then(model) == Some(Model::CmfWatch2Pro)
+                    && let Some(kind) = props.local_name.as_deref().and_then(model)
+                    && kind.is_ble()
                 {
-                    found.insert(DeviceId(peer.id().to_string()), peer);
+                    found.insert(DeviceId(peer.id().to_string()), (kind, peer));
                 }
             }
-            self.watches = found;
+            self.peripherals = found;
             Ok(self
-                .watches
-                .keys()
-                .cloned()
-                .map(|id| (id, Model::CmfWatch2Pro))
+                .peripherals
+                .iter()
+                .map(|(id, (kind, _))| (id.clone(), *kind))
                 .collect())
         });
         Scan { classic, ble }
     }
     fn open(&mut self, id: &DeviceId, model: Model) -> Result<Box<dyn Transport>> {
-        if model == Model::CmfWatch2Pro {
-            let peer = self.watches.get(id).ok_or(io::ErrorKind::NotFound)?.clone();
+        if model == Model::UsbHeadset {
+            return Ok(Box::new(crate::hid::Input(id.clone())));
+        }
+        if model.is_ble() {
+            let (_, peer) = self
+                .peripherals
+                .get(id)
+                .filter(|(kind, _)| *kind == model)
+                .ok_or(io::ErrorKind::NotFound)?;
             wait(3, self.powered_adapter())?;
-            return Ok(Box::new(Ble::open(peer)?));
+            return Ok(Box::new(Ble::open(peer.clone(), model)?));
         }
         classic::open(id, model)
     }
@@ -136,15 +146,23 @@ impl RadioAdapter for Radio {
 
 struct Ble {
     peer: Peripheral,
-    shell: Characteristic,
+    shell: Option<Characteristic>,
+    rx: Uuid,
     command: Characteristic,
     events: Pin<Box<dyn Stream<Item = ValueNotification> + Send>>,
-    frames: Frames,
+    frames: Option<Frames>,
     reading_shell: bool,
     pairing: bool,
 }
 impl Ble {
-    fn open(peer: Peripheral) -> Result<Self> {
+    fn open(peer: Peripheral, model: Model) -> Result<Self> {
+        let watch = model == Model::CmfWatch2Pro;
+        let (service, tx, rx) = if watch {
+            (w::SERVICE, w::TX, w::RX)
+        } else {
+            let svc = plugbay_protocols::gatt::service(model)?;
+            (svc.uuid, svc.tx, svc.rx)
+        };
         let result = wait(15, async {
             peer.connect().await.map_err(ble_error)?;
             peer.discover_services().await.map_err(ble_error)?;
@@ -153,21 +171,22 @@ impl Ble {
                     .into_iter()
                     .find(|c| {
                         c.uuid == Uuid::from_u128(id)
-                            && (matches!(id, w::SHELL_RX | w::SHELL_TX)
-                                || c.service_uuid == Uuid::from_u128(w::SERVICE))
+                            && ((watch && matches!(id, w::SHELL_RX | w::SHELL_TX))
+                                || c.service_uuid == Uuid::from_u128(service))
                     })
                     .ok_or_else(|| ble_error(btleplug::Error::NoSuchCharacteristic))
             };
             let events = peer.notifications().await.map_err(ble_error)?;
-            for id in [w::SHELL_RX, w::RX] {
+            for id in watch.then_some(w::SHELL_RX).into_iter().chain([rx]) {
                 peer.subscribe(&get(id)?).await.map_err(ble_error)?;
             }
             Ok(Self {
                 peer: peer.clone(),
-                shell: get(w::SHELL_TX)?,
-                command: get(w::TX)?,
+                shell: watch.then(|| get(w::SHELL_TX)).transpose()?,
+                rx: Uuid::from_u128(rx),
+                command: get(tx)?,
                 events,
-                frames: Frames::new(Model::CmfWatch2Pro),
+                frames: watch.then(|| Frames::new(model)),
                 reading_shell: false,
                 pairing: false,
             })
@@ -180,14 +199,17 @@ impl Ble {
 }
 impl Transport for Ble {
     fn write(&mut self, frame: &[u8]) -> Result<()> {
-        self.reading_shell = frame == w::SHELL;
-        self.pairing = frame.get(9..11) == Some(&[0x80, 0x49]);
+        self.reading_shell = self.shell.is_some() && frame == w::SHELL;
+        self.pairing = self.shell.is_some() && frame.get(9..11) == Some(&[0x80, 0x49]);
         let c = if self.reading_shell {
-            &self.shell
+            self.shell.as_ref().ok_or(ErrorKind::InvalidInput)?
         } else {
             &self.command
         };
-        let kind = if c.properties.contains(CharPropFlags::WRITE) {
+        let kind = if c.properties.contains(CharPropFlags::WRITE)
+            && (self.shell.is_some()
+                || !c.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE))
+        {
             WriteType::WithResponse
         } else {
             WriteType::WithoutResponse
@@ -201,7 +223,8 @@ impl Transport for Ble {
             let mut shell = Vec::new();
             loop {
                 if !self.reading_shell
-                    && let Some(frame) = self.frames.take()?
+                    && let Some(frames) = &mut self.frames
+                    && let Some(frame) = frames.take()?
                 {
                     return Ok(frame);
                 }
@@ -222,9 +245,13 @@ impl Transport for Ble {
                     if shell.trim_ascii_end().ends_with(b"OK") {
                         return Ok(shell);
                     }
-                } else if v.uuid == Uuid::from_u128(w::RX) {
-                    check(self.frames.bytes.len() + v.value.len() <= 16384)?;
-                    self.frames.bytes.extend(v.value);
+                } else if v.uuid == self.rx {
+                    if let Some(frames) = &mut self.frames {
+                        frames.push(&v.value)?;
+                    } else {
+                        // Headphone notifications are complete datagrams, not a serial stream.
+                        return Ok(v.value);
+                    }
                 }
             }
         })
