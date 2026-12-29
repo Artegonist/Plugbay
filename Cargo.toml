@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/plugbay-core",
+    "crates/plugbay-history",
+    "crates/plugbay-sync",
     "crates/plugbay-bt",
     "crates/plugbay-protocols",
     "crates/plugbay-ui",
@@ -16,6 +18,8 @@ license = "GPL-3.0-only"
 
 [workspace.dependencies]
 plugbay-core = { path = "crates/plugbay-core" }
+plugbay-history = { path = "crates/plugbay-history" }
+plugbay-sync = { path = "crates/plugbay-sync" }
 plugbay-bt = { path = "crates/plugbay-bt", default-features = false }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "io-util", "macros", "time"] }

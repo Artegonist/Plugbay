@@ -1,0 +1,17 @@
+[package]
+name = "plugbay-history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Experimental Gadgetbridge and phone companion history import"
+
+[dependencies]
+serde.workspace = true
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono-tz = "0.10"
+rusqlite = { version = "0.37", features = ["bundled", "hooks", "limits"] }
+
+[dev-dependencies]
+tempfile = "3"

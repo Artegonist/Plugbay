@@ -47,3 +47,23 @@ jobs:
         run: cargo test --workspace --locked
       - name: Test backend without platform Bluetooth
         run: cargo test --locked -p plugbay-bt --no-default-features
+
+  apple-companion:
+    name: Experimental iOS companion
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test shared Swift contract
+        run: swift test --package-path mobile/apple --scratch-path dist/swift-tests
+      - name: Test FMC integration installer
+        run: python3 -m unittest discover -s integrations/fmc/tests
+      - name: Build iOS app without signing
+        run: >-
+          xcodebuild -quiet
+          -project mobile/ios/PlugbayCompanion.xcodeproj
+          -scheme PlugbayCompanion
+          -configuration Debug
+          -sdk iphonesimulator
+          -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath dist/ios-build
+          CODE_SIGNING_ALLOWED=NO build

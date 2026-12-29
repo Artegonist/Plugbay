@@ -71,3 +71,39 @@ fn no_implicit_simulation() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--mock"));
 }
+
+#[test]
+fn gadgetbridge_inspection_is_explicit_and_independent_of_bluetooth() {
+    let output = cli(&["gadgetbridge", "missing-export.db", "--json"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("экспорта Gadgetbridge"));
+    assert!(!error.contains("--mock"));
+    let help = cli(&["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Экспериментально"));
+}
+
+#[test]
+fn companion_json_is_inspected_without_bluetooth_or_implicit_simulation() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../mobile/apple/Tests/PlugbayBridgeCoreTests/Fixtures/snapshot-v1.json"
+    );
+    let before = std::fs::read(path).unwrap();
+    let snapshot = json(&["companion", path, "--json"]);
+    assert_eq!(snapshot["experimental"], true);
+    assert_eq!(snapshot["watches"][0]["steps"]["value"], 1500);
+    assert_eq!(snapshot["watches"][0]["heart_rate"]["value"], 72);
+    assert!(
+        snapshot["watches"][0]["source"]
+            .as_str()
+            .unwrap()
+            .contains("Plugbay Companion")
+    );
+    assert_eq!(before, std::fs::read(path).unwrap());
+    let missing = cli(&["companion", "missing-snapshot.json", "--json"]);
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&missing.stderr).contains("--mock"));
+}

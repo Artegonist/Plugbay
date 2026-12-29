@@ -2,6 +2,13 @@
 /dist/
 __pycache__/
 
+# Swift and Xcode local build/user state
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
 # Blender projects, backups, renders and diagnostic captures
 *.blend*
 *.dump

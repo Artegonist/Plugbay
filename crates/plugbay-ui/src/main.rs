@@ -29,6 +29,19 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Экспериментально: проверить JSON Plugbay / FMC Companion без сохранения
+    Companion {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Экспериментально: прочитать экспорт Gadgetbridge без Bluetooth и сохранения
+    Gadgetbridge {
+        /// Database export (.db) с данными CMF Watch Pro 2
+        file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Показать состояние без запуска окна
     Status {
         #[arg(long)]
@@ -99,6 +112,47 @@ fn status(mock: &DeviceManager) -> Status {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    if let Some(Command::Companion { file, json }) = &args.command {
+        if std::fs::metadata(file)
+            .map_err(|_| "Не удалось открыть JSON Companion")?
+            .len()
+            > 2 * 1024 * 1024
+        {
+            return Err("Пакет Companion больше 2 МБ".into());
+        }
+        let data = std::fs::read(file).map_err(|_| "Не удалось прочитать JSON Companion")?;
+        let history = plugbay_history::inspect_companion(&data)?;
+        if *json {
+            println!(
+                "{}",
+                serde_json::to_string(&history).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Plugbay Companion · Экспериментально: {} источников",
+                history.watches.len()
+            );
+        }
+        return Ok(());
+    }
+    if let Some(Command::Gadgetbridge { file, json }) = &args.command {
+        let history = plugbay_history::inspect(file)?;
+        if *json {
+            println!(
+                "{}",
+                serde_json::to_string(&history).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("Gadgetbridge · Экспериментально");
+            for watch in history.watches {
+                println!(
+                    "{}: {} записей; пропущено {}",
+                    watch.name, watch.records, watch.skipped
+                );
+            }
+        }
+        return Ok(());
+    }
     #[cfg(feature = "gui")]
     if args.command.is_none() {
         return gui::run(args.mock);
@@ -108,6 +162,7 @@ fn run(args: Args) -> Result<(), String> {
     }
     let mut mock = DeviceManager::new(true).map_err(|e| e.to_string())?;
     match args.command {
+        Some(Command::Gadgetbridge { .. } | Command::Companion { .. }) => unreachable!(),
         Some(Command::Status { json: false }) => {
             println!("Демонстрация\n{}", status(&mock).tooltip)
         }

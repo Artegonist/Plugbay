@@ -89,6 +89,20 @@ All **75 Bluetooth profiles** in the development [catalog](crates/plugbay-core/s
 
 **USB HID** is separate from the Bluetooth catalog. Plugbay can read the battery of compatible USB headsets and receivers via [HeadsetControl](https://github.com/Sapd/HeadsetControl). On macOS run `brew install sapd/headsetcontrol/headsetcontrol` and scan again. On Linux make `headsetcontrol` available on `PATH` and grant HID access. Bluetooth works without it. The integration was tested with HeadsetControl 4.4.0’s virtual test device.
 
+## Watch history through your phone · experimental
+
+The development branch supports **Android/Gadgetbridge** and **iPhone/Apple Health**. For Android, sync **CMF Watch Pro 2** in Gadgetbridge, create an activity **Database export**, transfer the SQLite file, and open **С телефона → Импортировать .db / .json**. A full ZIP containing settings is not needed. A separate Android companion is not implemented yet.
+
+For **iPhone**, [Plugbay Companion](mobile/ios/README.md) reads a selected Apple Health source and sends seven days of steps, heart rate and sleep over local HTTPS. Open **С телефона → Подключить телефон** on the computer, scan its QR in the phone app, select the source, and send. JSON export also supports manual file transfer. Build and sign the app in Xcode; it is not published in the App Store.
+
+An [installer for a Plugbay tab](integrations/fmc/README.md) supports your own **FMC Companion iOS build**. The tab reads Apple Health itself; it does not add watch history synchronization to FMC. A watch app must first write the measurements to Apple Health. This is a source integration, not a feature of the published FMC app.
+
+History stays local, keeps measurement timestamps, and repeated delivery does not double step totals. HealthKit provides neither watch battery nor commands; recorded battery readings can come from Gadgetbridge. iPhone delivery is manual while the app is open. Unsigned compilation and software checks passed; physical phone/watch compatibility is unverified. See [setup, format and limits](docs/watch-phone-bridge.md) (Russian).
+
+| Gadgetbridge history · emulator example | Compact window · 640 × 520 |
+| :---: | :---: |
+| ![Experimental watch history with measurement timestamps](docs/screenshots/phone.webp) | ![Watch readings in the compact window](docs/screenshots/compact-phone.webp) |
+
 ## Emulator Mode
 
 Emulator Mode is off by default. Open **Настройки → Режим эмулятора** to turn it on. Plugbay saves the preference in its user configuration directory:
@@ -108,7 +122,7 @@ cargo run --locked -p plugbay-ui -- --mock
 
 ## Command line
 
-The CLI requires `--mock` and uses a separate in-process emulator. It does not control an open GUI or physical hardware:
+The `status` and `anc` commands require `--mock` and use a separate in-process emulator. They do not control an open GUI or physical hardware:
 
 ```bash
 cargo run --locked -p plugbay-ui --no-default-features -- --mock status --json
@@ -117,6 +131,15 @@ cargo run --locked -p plugbay-ui --no-default-features -- --mock anc off --devic
 ```
 
 ANC modes are `off`, `on`, and `transparency`. JSON status includes `text`, `tooltip`, a `mock` marker, and the device snapshot; it can feed a status bar such as Waybar. A sample user service is in [packaging/linux/plugbay.service](packaging/linux/plugbay.service).
+
+Experimental Gadgetbridge and Companion file inspection works without `--mock`, Bluetooth or saving history:
+
+```bash
+cargo run --locked -p plugbay-ui --no-default-features -- gadgetbridge /path/to/Gadgetbridge.db --json
+cargo run --locked -p plugbay-ui --no-default-features -- companion /path/to/Plugbay-history.json --json
+```
+
+The JSON includes `experimental: true`, measurement summaries and timestamps without watch addresses.
 
 ## Development
 
@@ -177,8 +200,11 @@ See [tools/README.md](tools/README.md) for real window screenshots and frozen li
 
 - `plugbay-core` — device models, capabilities, snapshots, commands, and activity events.
 - `plugbay-protocols` — packet parsing and stateful drivers for supported devices.
+- `plugbay-history` — experimental Gadgetbridge/Companion import and local watch history storage.
+- `plugbay-sync` — opt-in local HTTPS receiver with QR phone pairing.
+- `mobile/apple` and `mobile/ios` — shared HealthKit module and standalone Plugbay Companion; `integrations/fmc` embeds the same screen in FMC.
 - `plugbay-bt` — bounded command worker, completion receipts, virtual devices and a replaceable adapter. The `native` feature enables BlueZ on Linux, and IOBluetooth/CoreBluetooth on macOS.
-- `plugbay-ui` — the `iced` desktop app, settings, and mock-only CLI.
+- `plugbay-ui` — the `iced` desktop app, settings, emulator CLI and history file inspection.
 
 The interface bundles Inter and IBM Plex Mono with their SIL Open Font License files. Palette and spacing notes are in [docs/design.md](docs/design.md); reusable UI values are in [design_tokens.rs](crates/plugbay-ui/src/design_tokens.rs). `examples/bloodsnow.toml` shows a static palette override.
 

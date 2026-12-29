@@ -10,6 +10,11 @@ pub(super) enum Step {
     Save(Id, usize, Screenshot),
 }
 const SCREENS: &[(&str, Page, &str, Mode)] = &[
+    ("phone", Page::Phone, "watch", Mode::Light),
+    ("phone-dark", Page::Phone, "watch", Mode::Dark),
+    ("compact-phone", Page::Phone, "watch", Mode::Light),
+    ("phone-empty", Page::Phone, "watch", Mode::Light),
+    ("phone-error", Page::Phone, "watch", Mode::Dark),
     ("overview", Page::Overview, "freebuds", Mode::Dark),
     ("freebuds-5i", Page::Details, "freebuds", Mode::Light),
     ("cmf-watch-pro-2", Page::Details, "watch", Mode::Dark),
@@ -121,6 +126,14 @@ impl App {
         };
         match step {
             Step::Show(id, i) => {
+                if !posters
+                    && !poses
+                    && let Some((name, ..)) = SCREENS.get(i)
+                    && let Ok(filter) = std::env::var("PLUGBAY_CAPTURE_SCREENS")
+                    && !filter.split(',').any(|part| part == *name)
+                {
+                    return Task::done(Message::Capture(Step::Show(id, i + 1)));
+                }
                 let (page, model, theme, finish) = if poses {
                     let Some(&(_, phase, angle)) = sequence.get(i) else {
                         return iced::exit();
@@ -155,6 +168,18 @@ impl App {
                 }
                 let mut navigation = self.navigate(page);
                 let name = if posters || poses { "" } else { SCREENS[i].0 };
+                if page == Page::Phone {
+                    self.phone = phone::State::demo();
+                    if name == "phone-empty" {
+                        self.phone.dashboard.watches.clear();
+                    }
+                    if name == "phone-error" {
+                        self.phone.error = Some(
+                            "Нужен Database export Gadgetbridge (.db), а не ZIP или файл настроек"
+                                .into(),
+                        );
+                    }
+                }
                 if name == "devices-filtered" {
                     navigation = navigation
                         .chain(self.update(Message::Category(Category::Audio)))

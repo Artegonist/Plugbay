@@ -37,6 +37,7 @@ mod actions;
 mod browse;
 mod model;
 mod pages;
+mod phone;
 mod visuals;
 use actions::Pending;
 use browse::{Browse, Category, ConnectionFilter, Sort};
@@ -50,9 +51,11 @@ enum Page {
     Settings,
     Details,
     Add,
+    Phone,
 }
 #[derive(Debug, Clone)]
 enum Message {
+    Phone(phone::Event),
     Grab(Point),
     Drag(Point),
     Release,
@@ -90,6 +93,7 @@ enum Message {
     Back,
 }
 struct App {
+    phone: phone::State,
     visuals: Visuals,
     pending: Pending,
     settings: Settings,
@@ -206,6 +210,11 @@ impl App {
         visuals.enabled = !settings.reduce_motion;
         let hub = Controller::spawn(demo);
         let mut app = Self {
+            phone: if demo {
+                phone::State::demo()
+            } else {
+                phone::State::default()
+            },
             visuals,
             settings,
             #[cfg(feature = "capture")]
@@ -228,7 +237,7 @@ impl App {
             poll: !settings.disable_polling,
             notice: None,
         };
-        let task = app.listen();
+        let task = Task::batch([app.listen(), app.load_phone()]);
         #[cfg(feature = "capture")]
         let task = Task::batch([task, capture::start()]);
         (app, task)
@@ -263,6 +272,12 @@ impl App {
         ];
         if self.poll && !self.demo {
             subscriptions.push(iced::time::every(Duration::from_secs(30)).map(|_| Message::Refresh))
+        }
+        if self.phone.receiver.is_some() && !self.demo {
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(1))
+                    .map(|_| Message::Phone(phone::Event::Tick)),
+            );
         }
         if self.visuals.playing() {
             subscriptions.push(window::frames().map(Message::Frame));
@@ -308,6 +323,7 @@ impl App {
     }
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Phone(event) => return self.update_phone(event),
             #[cfg(feature = "capture")]
             Message::Capture(step) => return self.capture(step),
             Message::Grab(pos) => self.visuals.grab(pos),
@@ -430,7 +446,7 @@ impl App {
             }
             Message::Width(w) => self.width = w,
             Message::Demo => {
-                if !self.demo && self.pending.any() {
+                if self.phone.busy || (!self.demo && self.pending.any()) {
                     self.notice = Some("Дождитесь завершения операции с устройством".into());
                     return Task::none();
                 }
@@ -450,8 +466,13 @@ impl App {
                 let navigation = self.navigate(Page::Overview);
                 self.settings = settings;
                 self.demo = demo;
+                self.phone = if demo {
+                    phone::State::demo()
+                } else {
+                    phone::State::default()
+                };
                 self.hub = Controller::spawn(demo);
-                return Task::batch([self.listen(), navigation]);
+                return Task::batch([self.listen(), navigation, self.load_phone()]);
             }
             Message::ResetDemo => {
                 if self.demo {
@@ -605,6 +626,7 @@ impl App {
             Page::Activity => self.activity(p),
             Page::Settings => self.settings(p),
             Page::Add => self.add(p),
+            Page::Phone => self.phone(p),
         });
         let main = column![
             self.toolbar(p),
@@ -681,6 +703,7 @@ impl App {
             (Page::Overview, icon!("overview"), "Обзор"),
             (Page::Devices, icon!("devices"), "Устройства"),
             (Page::Activity, icon!("activity"), "Активность"),
+            (Page::Phone, icon!("watch"), "С телефона"),
         ] {
             nav = nav.push(entry(
                 data,
@@ -785,6 +808,7 @@ impl App {
             Page::Settings => "Настройки",
             Page::Add => "Добавить устройство",
             Page::Details => "Устройство",
+            Page::Phone => "Часы с телефона",
         };
         bar = bar.push(bold(title, 17, p.text)).push(space().width(Fill));
         if self.demo && self.compact() && !self.narrow() {

@@ -12,5 +12,7 @@
     <key>NSHighResolutionCapable</key><true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Plugbay использует Bluetooth для поиска устройств, чтения заряда и управления наушниками и часами.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Plugbay принимает выбранную вами историю часов от телефона в локальной сети.</string>
 </dict>
 </plist>

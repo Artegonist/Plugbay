@@ -1,0 +1,58 @@
+name: PlugbayCompanion
+options:
+  bundleIdPrefix: org.plugbay
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  PlugbayBridge:
+    path: ../apple
+targets:
+  PlugbayCompanion:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies:
+      - package: PlugbayBridge
+        product: PlugbayBridgeKit
+    entitlements:
+      path: App/PlugbayCompanion.entitlements
+      properties:
+        com.apple.developer.healthkit: true
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Plugbay Companion
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        NSHealthShareUsageDescription: Plugbay читает выбранный источник шагов, пульса и сна и передаёт историю только на подключённый вами компьютер.
+        NSCameraUsageDescription: Камера нужна для сканирования QR-кода подключения к Plugbay на компьютере.
+        NSLocalNetworkUsageDescription: Plugbay передаёт выбранную историю на ваш компьютер в локальной сети по зашифрованному соединению.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            10.0.0.0/8:
+              NSExceptionAllowsInsecureHTTPLoads: true
+            172.16.0.0/12:
+              NSExceptionAllowsInsecureHTTPLoads: true
+            192.168.0.0/16:
+              NSExceptionAllowsInsecureHTTPLoads: true
+            169.254.0.0/16:
+              NSExceptionAllowsInsecureHTTPLoads: true
+            127.0.0.0/8:
+              NSExceptionAllowsInsecureHTTPLoads: true
+        CFBundleURLTypes:
+          - CFBundleURLName: org.plugbay.companion
+            CFBundleURLSchemes: [plugbay-companion]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.plugbay.companion
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+schemes:
+  PlugbayCompanion:
+    build:
+      targets:
+        PlugbayCompanion: all

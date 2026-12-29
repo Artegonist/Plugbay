@@ -551,6 +551,17 @@ impl App {
             ));
         }
         let mut body = column![self.showcase(p, d, true), group(p, info)].spacing(22);
+        if watch(d) {
+            body = body.push(panel(
+                p,
+                line(
+                    p,
+                    "Данные с телефона · Экспериментально",
+                    "История Gadgetbridge с Android или Apple Health с iPhone",
+                    control(p, "Открыть", false, Message::Go(Page::Phone)),
+                ),
+            ));
+        }
         if self.demo && connected(d) {
             let busy = self.pending.blocks(&Action::Level(d.id.clone(), 0, 0));
             let mut bars = row![].spacing(25);
@@ -712,6 +723,19 @@ impl App {
             )
         };
         let mut body = column![panel(p, line)].spacing(18);
+        body = body.push(panel(
+            p,
+            column![
+                bold("Часы с телефона · Экспериментально", 15, p.text),
+                txt(
+                    "Подключите iPhone через Plugbay Companion или импортируйте историю Gadgetbridge с Android.",
+                    13,
+                    p.secondary
+                ),
+                control(p, "С телефона", false, Message::Go(Page::Phone)),
+            ]
+            .spacing(10),
+        ));
         if !self.state.devices.is_empty() {
             body = body.push(self.device_list(p, self.state.devices.iter(), true));
         }

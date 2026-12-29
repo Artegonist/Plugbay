@@ -14,10 +14,13 @@ path = "src/main.rs"
 [features]
 default = ["gui"]
 capture = ["gui"]
-gui = ["plugbay-bt/native", "dep:iced", "dep:iced_renderer", "dep:tokio", "dep:glam", "dep:bytemuck", "dep:flate2", "dep:toml", "dep:image", "dep:chrono"]
+gui = ["plugbay-bt/native", "dep:iced", "dep:iced_renderer", "dep:tokio", "dep:glam", "dep:bytemuck", "dep:flate2", "dep:toml", "dep:image", "dep:chrono", "dep:rfd", "dep:plugbay-sync", "dep:qrcode"]
 
 [dependencies]
 plugbay-core.workspace = true
+plugbay-history.workspace = true
+plugbay-sync = { workspace = true, optional = true }
+qrcode = { version = "0.14.1", default-features = false, features = ["svg"], optional = true }
 plugbay-bt.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
 iced_renderer = { version = "0.14", optional = true }
@@ -29,6 +32,7 @@ image = { version = "0.25", default-features = false, features = ["webp"], optio
 clap = { version = "4.5", features = ["derive"] }
 serde.workspace = true
 serde_json = "1"
+rfd = { version = "0.15.4", optional = true, default-features = false, features = ["xdg-portal", "tokio"] }
 toml = { version = "0.9", optional = true }
 iced = { version = "0.14", optional = true, default-features = false, features = [
     "advanced", "wgpu", "tiny-skia", "image-without-codecs", "x11", "wayland", "tokio", "advanced-shaping", "crisp", "svg",

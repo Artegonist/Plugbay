@@ -89,6 +89,20 @@ cd Plugbay-0.1.0-linux-x86_64
 
 **USB HID** работает отдельно от каталога Bluetooth. Plugbay показывает только заряд совместимых USB-гарнитур и приёмников через [HeadsetControl](https://github.com/Sapd/HeadsetControl). В macOS установите `brew install sapd/headsetcontrol/headsetcontrol` и повторите поиск. В Linux нужен `headsetcontrol` в `PATH` и доступ к HID. Без утилиты Bluetooth работает как обычно. Интеграцию проверяли на тестовом устройстве HeadsetControl 4.4.0.
 
+## Часы через телефон · экспериментально
+
+В ветке разработки доступны два способа передачи истории. На **Android** синхронизируйте **CMF Watch Pro 2 в Gadgetbridge**, сделайте **Database export** базы активности, перенесите SQLite-файл и откройте **С телефона → Импортировать .db / .json**. Полный ZIP с настройками не нужен. Отдельного Android-компаньона пока нет.
+
+Для **iPhone** добавлен [Plugbay Companion](mobile/ios/README.md): выбранный источник Apple Health, шаги, пульс и сон за семь дней, QR-подключение и отправка в Plugbay по локальному HTTPS. На компьютере: **С телефона → Подключить телефон**, на телефоне — сканировать QR, выбрать источник и отправить историю. Можно сохранить JSON и перенести его вручную. Приложение нужно собрать и подписать в Xcode; в App Store оно не опубликовано.
+
+Для собственной iOS-сборки **FMC Companion** есть [установщик вкладки Plugbay](integrations/fmc/README.md). Вкладка читает Apple Health самостоятельно: она не добавляет FMC загрузку измерений с часов. Историю сначала должно записать в Apple Health приложение часов. Это дополнение к исходникам, а не функция опубликованного FMC.
+
+История хранится локально с датами измерений, повторная отправка не удваивает шаги. Через HealthKit заряд и команды недоступны; записанный заряд можно получить из Gadgetbridge. Отправка с iPhone пока только по кнопке при открытом приложении. Сборка без подписи и программные тесты прошли, реальные телефон и часы ещё не проверены. [Подключение, формат и ограничения](docs/watch-phone-bridge.md).
+
+| История Gadgetbridge · пример в эмуляторе | Компактное окно · 640 × 520 |
+| :---: | :---: |
+| ![Экспериментальная история часов с датами измерений](docs/screenshots/phone.webp) | ![Показания часов в компактном окне](docs/screenshots/compact-phone.webp) |
+
 ## Режим эмулятора
 
 По умолчанию режим выключен. Откройте **Настройки → Режим эмулятора**. Выбор сохраняется в пользовательском каталоге настроек:
@@ -108,7 +122,7 @@ cargo run --locked -p plugbay-ui -- --mock
 
 ## Командная строка
 
-CLI требует `--mock` и использует отдельный эмулятор в своём процессе. Он не управляет окном приложения или настоящим оборудованием:
+Команды `status` и `anc` требуют `--mock` и используют отдельный эмулятор в своём процессе. Они не управляют окном приложения или настоящим оборудованием:
 
 ```bash
 cargo run --locked -p plugbay-ui --no-default-features -- --mock status --json
@@ -117,6 +131,15 @@ cargo run --locked -p plugbay-ui --no-default-features -- --mock anc off --devic
 ```
 
 Режимы ANC: `off`, `on` и `transparency`. JSON содержит `text`, `tooltip`, признак `mock` и снимок устройств; его можно использовать, например, в Waybar. Пример пользовательской службы находится в [packaging/linux/plugbay.service](packaging/linux/plugbay.service).
+
+Экспериментальная проверка файлов Gadgetbridge и Companion работает без `--mock`, Bluetooth и сохранения истории:
+
+```bash
+cargo run --locked -p plugbay-ui --no-default-features -- gadgetbridge /path/to/Gadgetbridge.db --json
+cargo run --locked -p plugbay-ui --no-default-features -- companion /path/to/Plugbay-history.json --json
+```
+
+JSON содержит `experimental: true`, сводки измерений и их даты без адресов часов.
 
 ## Разработка
 
@@ -177,8 +200,11 @@ cargo run --locked -p plugbay-bt --no-default-features --example headless_adapte
 
 - `plugbay-core` — модели и возможности устройств, снимки состояния, команды и события журнала.
 - `plugbay-protocols` — разбор пакетов и stateful-драйверы устройств.
+- `plugbay-history` — экспериментальный импорт Gadgetbridge/Companion и локальное хранение истории часов.
+- `plugbay-sync` — включаемый локальный HTTPS-приёмник с QR-подключением телефона.
+- `mobile/apple` и `mobile/ios` — общий модуль HealthKit и самостоятельный Plugbay Companion; `integrations/fmc` встраивает тот же экран в FMC.
 - `plugbay-bt` — ограниченный по очереди обработчик команд, подтверждение завершения, виртуальные устройства и заменяемый адаптер. Функция `native` подключает BlueZ в Linux, IOBluetooth для RFCOMM и CoreBluetooth для BLE в macOS.
-- `plugbay-ui` — приложение `iced`, настройки и CLI для эмулятора.
+- `plugbay-ui` — приложение `iced`, настройки, CLI эмулятора и проверки файлов истории.
 
 В приложение включены Inter и IBM Plex Mono с лицензиями SIL Open Font License. Цвета и отступы описаны в [docs/design.md](docs/design.md), общие значения интерфейса — в [design_tokens.rs](crates/plugbay-ui/src/design_tokens.rs). Пример статической палитры — `examples/bloodsnow.toml`.
 

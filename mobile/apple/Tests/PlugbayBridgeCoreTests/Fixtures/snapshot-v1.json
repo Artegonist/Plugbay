@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "installation_id": "00000000-0000-4000-8000-000000000001",
+  "generated_at": 1767000060000,
+  "source": {
+    "platform": "ios",
+    "app_id": "test.synthetic.health",
+    "name": "Часы · синтетический пример",
+    "transport": "Plugbay Companion",
+    "time_zone": "UTC"
+  },
+  "period": {
+    "start": 1766913600000,
+    "end": 1767000060000
+  },
+  "days": [
+    {
+      "date": "2025-12-29",
+      "steps": 1500,
+      "measured_at": 1767000000000
+    }
+  ],
+  "heart_rate": [
+    {
+      "timestamp": 1767000000000,
+      "value": 72
+    }
+  ],
+  "sleep_stages": [
+    {
+      "start": 1766992800000,
+      "end": 1766996400000,
+      "kind": 2
+    },
+    {
+      "start": 1766994600000,
+      "end": 1766995500000,
+      "kind": 4
+    }
+  ]
+}
