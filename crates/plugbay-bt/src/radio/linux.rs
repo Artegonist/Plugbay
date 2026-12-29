@@ -105,7 +105,15 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
             return Ok((Stream::connect(SocketAddr { addr, channel }).await?, None));
         }
         let d = adapter.device(addr).map_err(bluez_error)?;
-        let uuid = Uuid::from_u128(crate::adapter::serial_service(m)?);
+        let advertised = if m.protocol() == plugbay_core::Protocol::Soundcore {
+            d.uuids().await.map_err(bluez_error)?.unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let uuid = Uuid::from_u128(crate::adapter::select_serial_service(
+            m,
+            advertised.into_iter().map(|uuid| uuid.as_u128()),
+        )?);
         // BlueZ resolves the remote SDP channel and calls NewConnection before ConnectProfile returns.
         let mut profile = session
             .register_profile(Profile {

@@ -72,11 +72,48 @@ pub fn serial_service(model: Model) -> Result<u128> {
         Protocol::MdrV2 => Ok(sony::SERVICE),
         Protocol::GalaxyStandard => Ok(galaxy::STANDARD),
         Protocol::GalaxyNew => Ok(galaxy::NEW),
-        Protocol::Soundcore => Ok(soundcore::profile(model)?.service),
+        Protocol::Soundcore => soundcore::profile(model)?
+            .service
+            .ok_or(std::io::ErrorKind::Unsupported.into()),
         Protocol::HeyMelody => Ok(0x0000079a_d102_11e1_9b23_00025b00a5a5),
         Protocol::Rcsp => Ok(0x0000fd2d_0000_1000_8000_00805f9b34fb),
         Protocol::EarFun => Ok(0x00001101_0000_1000_8000_00805f9b34fb),
         _ => Err(std::io::ErrorKind::Unsupported.into()),
+    }
+}
+
+/// A recognized Soundcore model can advertise firmware-specific vendor services.
+/// Never replace a missing vendor channel with an arbitrary SPP service.
+pub fn select_serial_service(
+    model: Model,
+    advertised: impl IntoIterator<Item = u128>,
+) -> Result<u128> {
+    if model.protocol() != Protocol::Soundcore {
+        return serial_service(model);
+    }
+    let hint = plugbay_protocols::soundcore::profile(model)?.service;
+    let mut services: Vec<_> = advertised
+        .into_iter()
+        .filter(|uuid| {
+            uuid & 0xffff_ffff_ffff_ffff_ffff_ffff_fff0_0000
+                == 0x0cf12d31_fac3_4553_bd80_d6832e700000
+        })
+        .collect();
+    services.sort_unstable();
+    services.dedup();
+    if let Some(hint) = hint.filter(|hint| services.contains(hint)) {
+        return Ok(hint);
+    }
+    match services.as_slice() {
+        [service] => Ok(*service),
+        [] => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "SDP: сервис Soundcore не найден",
+        )),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "SDP: найдено несколько сервисов Soundcore",
+        )),
     }
 }
 
@@ -176,9 +213,42 @@ mod tests {
             "Galaxy Buds2 Pro (fake device)",
             "CMF Buds Pro 20",
             "FreeBuds 5i Pro",
+            "Soundcore Q20i Pro",
+            "Soundcore Space One Plus",
         ] {
             assert_eq!(identify(name), None);
         }
+        assert_eq!(identify("  soundcore Q20i  "), Some(Model::SoundcoreQ20i));
+        assert_eq!(
+            identify("soundcore Space One"),
+            Some(Model::SoundcoreSpaceOne)
+        );
+        assert_eq!(
+            identify("soundcore Space One Pro"),
+            Some(Model::SoundcoreSpace)
+        );
+    }
+    #[test]
+    fn soundcore_selects_only_an_unambiguous_advertised_vendor_service() {
+        let vendor = 0x0cf12d31_fac3_4553_bd80_d6832e7b3004;
+        let other = 0x0cf12d31_fac3_4553_bd80_d6832e7b3035;
+        let spp = 0x00001101_0000_1000_8000_00805f9b34fb;
+        assert_eq!(
+            select_serial_service(Model::SoundcoreQ20i, [spp, vendor, vendor]).unwrap(),
+            vendor
+        );
+        assert!(select_serial_service(Model::SoundcoreQ20i, [spp]).is_err());
+        assert!(select_serial_service(Model::SoundcoreQ20i, [vendor, other]).is_err());
+        assert!(select_serial_service(Model::SoundcoreQ20i, [vendor ^ (1 << 64)]).is_err());
+        let known = serial_service(Model::SoundcoreQ30).unwrap();
+        assert_eq!(
+            select_serial_service(Model::SoundcoreQ30, [other, known]).unwrap(),
+            known
+        );
+        assert_eq!(
+            select_serial_service(Model::SonyXm5, [vendor]).unwrap(),
+            serial_service(Model::SonyXm5).unwrap()
+        );
     }
     #[test]
     fn fragmented_and_coalesced() {

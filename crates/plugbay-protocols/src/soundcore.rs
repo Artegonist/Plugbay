@@ -1,5 +1,5 @@
-//! Soundcore: the sound-mode block is model-specific. Change only byte 0,
-//! retaining the user's wind suppression, ANC and transparency levels.
+//! Soundcore: preserve model-specific ANC, wind and transparency settings.
+//! Space One repeats the ambient mode in byte 2; other profiles change byte 0.
 use crate::{DeviceDriver, Result, Transport, check, invalid, percent};
 use plugbay_core::{
     BatteryInfo, Command, DeviceCapabilities, DeviceModel, NoiseControlMode as Mode, Report,
@@ -7,30 +7,35 @@ use plugbay_core::{
 use std::io::ErrorKind;
 
 pub struct Profile {
-    pub service: u128,
+    /// A capture-backed service hint. New models resolve the advertised vendor UUID.
+    pub service: Option<u128>,
     pub width: usize,
     step: u8,
     offset: u8,
     pub buds: bool,
     state_only: bool,
+    repeat_mode: bool,
 }
 pub fn profile(model: DeviceModel) -> Result<Profile> {
     use DeviceModel::*;
     let (suffix, width, step, offset) = match model {
-        SoundcoreQ30 => (0xb302a, 4, 20, 0),
-        SoundcoreSpace => (0xb3062, 6, 10, 1),
-        SoundcoreSpace2 => (0xd1402, 6, 10, 1),
-        SoundcoreLiberty => (0xb3954, 5, 1, 0),
-        SoundcoreLiberty5 => (0xb3957, 7, 10, 1),
+        SoundcoreQ30 => (Some(0xb302a), 4, 20, 0),
+        SoundcoreQ20i => (None, 4, 20, 0),
+        SoundcoreSpaceOne => (None, 6, 20, 0),
+        SoundcoreSpace => (Some(0xb3062), 6, 10, 1),
+        SoundcoreSpace2 => (Some(0xd1402), 6, 10, 1),
+        SoundcoreLiberty => (Some(0xb3954), 5, 1, 0),
+        SoundcoreLiberty5 => (Some(0xb3957), 7, 10, 1),
         _ => return Err(ErrorKind::Unsupported.into()),
     };
     Ok(Profile {
-        service: 0x0cf12d31_fac3_4553_bd80_d6832e700000 | suffix,
+        service: suffix.map(|suffix| 0x0cf12d31_fac3_4553_bd80_d6832e700000 | suffix),
         width,
         step,
         offset,
         buds: !model.single_cell(),
         state_only: model == DeviceModel::SoundcoreSpace2,
+        repeat_mode: model == DeviceModel::SoundcoreSpaceOne,
     })
 }
 pub const STATE: u16 = 0x0101;
@@ -153,6 +158,9 @@ impl DeviceDriver for Profile {
                 let mut b = self.block(t)?;
                 if let Command::Anc(m) = op {
                     b[0] = encode(m);
+                    if self.repeat_mode {
+                        b[2] = b[0];
+                    }
                     t.write(&frame(SET, &b, true)?)?;
                     b = self.block(t)?;
                 }
@@ -226,6 +234,20 @@ mod tests {
             body[37] = case;
             let b = profile(model).unwrap().battery(&body).unwrap();
             assert_eq!((b.left, b.right, b.case), expected);
+        }
+    }
+    #[test]
+    fn q20i_and_space_one_use_five_battery_steps_without_offset() {
+        for model in [DeviceModel::SoundcoreQ20i, DeviceModel::SoundcoreSpaceOne] {
+            let profile = profile(model).unwrap();
+            for level in 0..=5 {
+                assert_eq!(
+                    profile.battery(&[level, 0]).unwrap().device,
+                    Some(level * 20)
+                );
+            }
+            assert!(profile.battery(&[6, 0]).is_err());
+            assert!(profile.battery(&[255, 0]).is_err());
         }
     }
 }

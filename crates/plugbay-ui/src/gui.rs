@@ -34,10 +34,12 @@ macro_rules! icon {
 mod widgets;
 use widgets::*;
 mod actions;
+mod browse;
 mod model;
 mod pages;
 mod visuals;
 use actions::Pending;
+use browse::{Browse, Category, ConnectionFilter, Sort};
 use visuals::{Finish, Visuals};
 type View = Element<'static, Message>;
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,6 +73,9 @@ enum Message {
     Select(DeviceId),
     Do(Action),
     Filter(u8),
+    Category(Category),
+    ConnectionFilter(ConnectionFilter),
+    Sort(Sort),
     Theme,
     Sidebar,
     Demo,
@@ -103,6 +108,7 @@ struct App {
     selected: Option<DeviceId>,
     query: String,
     filter: u8,
+    browse: Browse,
     poll: bool,
     notice: Option<String>,
 }
@@ -218,6 +224,7 @@ impl App {
             selected: None,
             query: String::new(),
             filter: 0,
+            browse: Browse::default(),
             poll: !settings.disable_polling,
             notice: None,
         };
@@ -275,6 +282,9 @@ impl App {
         Subscription::batch(subscriptions)
     }
     fn navigate(&mut self, page: Page) -> Task<Message> {
+        let preserve_search = (self.page == Page::Devices
+            || (self.page == Page::Details && self.parent == Page::Devices))
+            && matches!(page, Page::Devices | Page::Details);
         if !matches!(self.page, Page::Details | Page::Add)
             && matches!(page, Page::Details | Page::Add)
         {
@@ -290,7 +300,9 @@ impl App {
         }
         self.page = page;
         self.filter = 0;
-        self.query.clear();
+        if !preserve_search {
+            self.query.clear();
+        }
         self.notice = None;
         iced::widget::operation::snap_to("content", scrollable::RelativeOffset::START)
     }
@@ -354,6 +366,27 @@ impl App {
             Message::Sidebar => self.collapsed = !self.collapsed,
             Message::Go(page) => return self.navigate(page),
             Message::Filter(i) => self.filter = i,
+            Message::Category(category) => {
+                self.browse.category = category;
+                return iced::widget::operation::snap_to(
+                    "content",
+                    scrollable::RelativeOffset::START,
+                );
+            }
+            Message::ConnectionFilter(connection) => {
+                self.browse.connection = connection;
+                return iced::widget::operation::snap_to(
+                    "content",
+                    scrollable::RelativeOffset::START,
+                );
+            }
+            Message::Sort(sort) => {
+                self.browse.sort = sort;
+                return iced::widget::operation::snap_to(
+                    "content",
+                    scrollable::RelativeOffset::START,
+                );
+            }
             Message::Select(id) => {
                 if self.page == Page::Details && self.selected.as_ref() == Some(&id) {
                     return Task::none();
@@ -381,6 +414,7 @@ impl App {
             Message::ResetFilters => {
                 self.query.clear();
                 self.filter = 0;
+                self.browse.reset_filters();
                 self.page = Page::Devices;
                 self.visuals.stop();
                 return iced::widget::operation::snap_to(

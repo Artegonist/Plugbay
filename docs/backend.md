@@ -49,9 +49,11 @@ pub trait RadioAdapter {
 
 ## Профили устройств
 
-[`DeviceModel::CATALOG`](../crates/plugbay-core/src/devices.rs) объединяет 73 Bluetooth-профиля. Каждая строка задаёт стабильный идентификатор эмулятора, имя, форму и протокол. `UsbHeadset` определяется при поиске отдельно. `BatteryService` и `AppleContinuity` зарезервированы.
+[`DeviceModel::CATALOG`](../crates/plugbay-core/src/devices.rs) объединяет 75 Bluetooth-профилей. Каждая строка задаёт стабильный идентификатор эмулятора, имя, форму и протокол. `UsbHeadset` определяется при поиске отдельно. `BatteryService` и `AppleContinuity` зарезервированы.
 
-`adapter::identify` принимает полное имя модели или известный псевдоним. Для Classic сначала проверьте `DeviceModel::rfcomm_channel()`: HUAWEI и HONOR используют канал 1 или 16, Bose — 8. В остальных случаях `adapter::serial_service` задаёт UUID для SDP, в том числе разные сервисы для Sony MDR v1/v2 и двух поколений Galaxy Buds. Не выбирайте произвольный SPP, если сервис не найден.
+`adapter::identify` принимает полное имя модели или известный псевдоним. Для Classic сначала проверьте `DeviceModel::rfcomm_channel()`: HUAWEI и HONOR используют канал 1 или 16, Bose — 8. В остальных случаях `adapter::select_serial_service` выбирает UUID для SDP. У Sony MDR v1/v2 и двух поколений Galaxy Buds он фиксированный. Для Soundcore используется UUID из опубликованных устройством сервисов в пространстве `0cf12d31-fac3-4553-bd80-d6832e7xxxxx`: при наличии предпочтителен известный UUID профиля, иначе допустим ровно один сервис производителя. Отсутствие или неоднозначность сервиса возвращает ошибку. Произвольный SPP не подставляется. Это правило применяется в macOS и Linux.
+
+Soundcore Q20i (`q20i`, A3004) и Space One (`space-one`, A3035) добавлены по структурам [OpenSCQ30 b9d2bab](https://github.com/Oppzippy/OpenSCQ30/tree/b9d2bab0ce94dfd4cfe24ecded80b8c50150f817/lib/src/devices/soundcore). Оба профиля читают заряд по шкале 0–5 без смещения и предоставляют три режима ANC. При переключении сохраняются остальные байты настроек; у Space One обновляется также повтор режима в байте 2. Проверены фиксированные векторы пакетов и эмулятор; физические устройства ещё не проверены.
 
 У BLE-профилей разные сервисы и правила чтения. CMF Watch Pro 2 использует FFF0 и сборку фрагментов в `Frames`. JBL и TOZO получают отдельные уведомления GATT, параметры в [`gatt.rs`](../crates/plugbay-protocols/src/gatt.rs). Кейс TOZO NC9 Pro требует отдельного подключения и в интерфейсе не отображается.
 

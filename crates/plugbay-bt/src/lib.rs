@@ -243,7 +243,9 @@ impl DeviceManager {
             step(match model {
                 Model::UsbHeadset => "Чтение USB HID через HeadsetControl",
                 _ if model.is_ble() => "Подключение BLE и поиск сервисов GATT",
-                _ if adapter::serial_service(model).is_ok() => {
+                _ if adapter::serial_service(model).is_ok()
+                    || model.protocol() == Protocol::Soundcore =>
+                {
                     "Поиск сервиса SDP и открытие канала RFCOMM"
                 }
                 _ => "Открытие канала Bluetooth Classic (RFCOMM)",
@@ -751,6 +753,26 @@ mod tests {
         assert_eq!(hub.device(&id).unwrap().battery.left, Some(3));
         let reset = DeviceManager::new(true).unwrap();
         assert_eq!(reset.snapshot.devices[0].battery.left, Some(82));
+    }
+
+    #[test]
+    fn new_soundcore_profiles_read_back_all_noise_modes_and_battery_limits() {
+        let mut hub = DeviceManager::new(true).unwrap();
+        for slug in ["q20i", "space-one"] {
+            let id = DeviceId(format!("mock-{slug}"));
+            for (level, mode) in [(0, Mode::Off), (80, Mode::On), (100, Mode::Transparency)] {
+                hub.apply(Action::Level(id.clone(), 0, level)).unwrap();
+                hub.apply(Action::Request(id.clone(), Command::Anc(mode)))
+                    .unwrap();
+                hub.apply(Action::Refresh).unwrap();
+                let device = hub.device(&id).unwrap();
+                assert_eq!(device.battery.device, Some(level));
+                assert_eq!(device.anc, Some(mode));
+                assert!(device.battery.left.is_none());
+                assert!(device.battery.right.is_none());
+                assert!(device.battery.case.is_none());
+            }
+        }
     }
 
     #[test]

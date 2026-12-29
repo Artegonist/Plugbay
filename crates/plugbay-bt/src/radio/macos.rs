@@ -3,10 +3,11 @@ use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
     rc::{Retained, autoreleasepool},
 };
-use objc2_foundation::{NSDate, NSObject, NSObjectProtocol, NSRunLoop, NSString};
+use objc2_foundation::{NSArray, NSDate, NSObject, NSObjectProtocol, NSRunLoop, NSString};
 use objc2_io_bluetooth::{
     BluetoothHCIPowerState, IOBluetoothDevice as Device, IOBluetoothHostController,
-    IOBluetoothRFCOMMChannel as Channel, IOBluetoothSDPUUID,
+    IOBluetoothRFCOMMChannel as Channel, IOBluetoothSDPDataElement, IOBluetoothSDPServiceRecord,
+    IOBluetoothSDPUUID,
 };
 use std::{
     ffi::c_void,
@@ -52,7 +53,49 @@ fn pump_run_loop() {
     });
 }
 
-fn sdp_port(device: &Device, service: u128) -> Result<u8> {
+fn advertised_services(device: &Device) -> Vec<u128> {
+    fn uuid_value(uuid: &IOBluetoothSDPUUID) -> Option<u128> {
+        // SAFETY: the framework normalizes its retained UUID into 16 readable bytes.
+        let normalized = unsafe { uuid.getUUIDWithLength(16) }?;
+        Some(u128::from_be_bytes(normalized.to_vec().try_into().ok()?))
+    }
+    let mut services = Vec::new();
+    // SAFETY: inspect only retained SDP objects and downcast every untyped element.
+    unsafe {
+        let Some(records) = device.services() else {
+            return services;
+        };
+        for item in records.iter() {
+            let Some(record) = item.downcast_ref::<IOBluetoothSDPServiceRecord>() else {
+                continue;
+            };
+            let Some(element) = record.getAttributeDataElement(1) else {
+                continue;
+            };
+            if let Some(uuid) = element.getUUIDValue() {
+                services.extend(uuid_value(&uuid));
+                continue;
+            }
+            // IOBluetooth can expose a sequence via getValue even when getArrayValue fails.
+            let Some(value) = element.getValue() else {
+                continue;
+            };
+            let Some(elements) = value.downcast_ref::<NSArray>() else {
+                continue;
+            };
+            for item in elements.iter() {
+                if let Some(element) = item.downcast_ref::<IOBluetoothSDPDataElement>()
+                    && let Some(uuid) = element.getUUIDValue()
+                {
+                    services.extend(uuid_value(&uuid));
+                }
+            }
+        }
+    }
+    services
+}
+
+fn sdp_port(device: &Device, model: Model) -> Result<u8> {
     // SAFETY: performSDPQuery explicitly permits a nil callback target. Wait for the
     // services timestamp to advance, so no callback can outlive a timed-out query.
     unsafe {
@@ -65,7 +108,12 @@ fn sdp_port(device: &Device, service: u128) -> Result<u8> {
             }
             pump_run_loop();
         }
-        let bytes = service.to_be_bytes();
+        let advertised = if model.protocol() == plugbay_core::Protocol::Soundcore {
+            advertised_services(device)
+        } else {
+            Vec::new()
+        };
+        let bytes = crate::adapter::select_serial_service(model, advertised)?.to_be_bytes();
         let uuid = IOBluetoothSDPUUID::uuidWithBytes_length(bytes.as_ptr().cast(), 16)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "SDP: неверный UUID"))?;
         let record = device.getServiceRecordForUUID(Some(&uuid)).ok_or_else(|| {
@@ -148,7 +196,7 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
             let port = if let Some(channel) = m.rfcomm_channel() {
                 channel
             } else {
-                sdp_port(&device, crate::adapter::serial_service(m)?)?
+                sdp_port(&device, m)?
             };
             let mut channel = None;
             let status = device.openRFCOMMChannelSync_withChannelID_delegate(

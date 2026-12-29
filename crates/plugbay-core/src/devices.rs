@@ -132,6 +132,8 @@ devices! {
     Galaxy4Pro, "buds4-pro", "Samsung Galaxy Buds4 Pro", Buds, GalaxyNew;
 
     SoundcoreQ30, "q30", "Soundcore Life Q30", Headphones, Soundcore;
+    SoundcoreQ20i, "q20i", "Soundcore Q20i", Headphones, Soundcore;
+    SoundcoreSpaceOne, "space-one", "Soundcore Space One", Headphones, Soundcore;
     SoundcoreSpace, "space-one-pro", "Soundcore Space One Pro", Headphones, Soundcore;
     SoundcoreSpace2, "space-2", "Soundcore Space 2", Headphones, Soundcore;
     SoundcoreLiberty, "liberty-4-pro", "Soundcore Liberty 4 Pro", Buds, Soundcore;

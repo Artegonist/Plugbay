@@ -2,7 +2,7 @@
 use hex_literal::hex;
 use plugbay_core::{BatteryInfo, Command, DeviceModel as M, NoiseControlMode as Mode, Report};
 use plugbay_protocols::{
-    DeviceDriver, Result, Transport, bose::Bmap, earbuds::Earbuds, gatt::Headphones,
+    DeviceDriver, Result, Transport, bose::Bmap, earbuds::Earbuds, gatt::Headphones, soundcore,
 };
 use std::{collections::VecDeque, io::ErrorKind};
 #[derive(Default)]
@@ -163,4 +163,43 @@ fn ble_respects_notification_lengths_and_checksum() {
             ErrorKind::InvalidData
         );
     }
+}
+
+// Model layouts from OpenSCQ30 b9d2bab; fixed vectors are independent of our encoder
+// and MockTransport. The state packets retain just the battery prefix used here.
+#[test]
+fn q20i_keeps_the_other_sound_settings_when_switching_anc() {
+    let mut t = packets(&[
+        &hex!("09ff00000101010c0005001c"),
+        &hex!("09ff00000106010e000202010023"),
+        &hex!("09ff00000106010e000002010021"),
+    ]);
+    let mut driver = soundcore::profile(M::SoundcoreQ20i).unwrap();
+    assert_eq!(battery(&mut driver, &mut t).device, Some(100));
+    assert_eq!(
+        driver.execute(&mut t, Command::Anc(Mode::On)).unwrap(),
+        Report::Anc(Mode::On)
+    );
+    assert_eq!(t.sent[0], hex!("08ee00000001010a0002"));
+    assert_eq!(t.sent[2], hex!("08ee00000006810e00000201008e"));
+}
+
+#[test]
+fn space_one_updates_both_ambient_bytes_and_preserves_wind_and_levels() {
+    let mut t = packets(&[
+        &hex!("09ff00000101010c0004001b"),
+        &hex!("09ff000001060110000253020101037c"),
+        &hex!("09ff000001060110000153010101037a"),
+    ]);
+    let mut driver = soundcore::profile(M::SoundcoreSpaceOne).unwrap();
+    assert_eq!(battery(&mut driver, &mut t).device, Some(80));
+    assert_eq!(
+        driver
+            .execute(&mut t, Command::Anc(Mode::Transparency))
+            .unwrap(),
+        Report::Anc(Mode::Transparency)
+    );
+    assert_eq!(t.sent[1], hex!("08ee00000006010a0007"));
+    assert_eq!(t.sent[2], hex!("08ee00000006811000015301010103e7"));
+    assert_eq!(t.sent[3], t.sent[1]);
 }

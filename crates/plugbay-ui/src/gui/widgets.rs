@@ -1,5 +1,5 @@
 use super::*;
-use iced::widget::{slider, svg, toggler};
+use iced::widget::{pick_list, slider, svg, toggler};
 use iced::{Border, Shadow, Vector};
 
 pub(super) fn txt(s: impl Into<String>, size: u16, ink: Color) -> View {
@@ -164,6 +164,45 @@ pub(super) fn segments(p: Palette, options: Vec<(&str, bool, Message)>, busy: bo
         );
     }
     chip(bar, p.well, 8.).padding(2).width(Fill).into()
+}
+pub(super) fn menu<T: Copy + Eq + std::fmt::Display + 'static>(
+    p: Palette,
+    options: &'static [T],
+    selected: T,
+    message: impl Fn(T) -> Message + 'static,
+) -> View {
+    pick_list(options, Some(selected), message)
+        .width(Fill)
+        .text_size(12)
+        .padding([8, 10])
+        .style(move |_, status| pick_list::Style {
+            text_color: p.text,
+            placeholder_color: p.muted,
+            handle_color: p.secondary,
+            background: if matches!(status, pick_list::Status::Hovered) {
+                p.hover
+            } else {
+                p.surface
+            }
+            .into(),
+            border: border(
+                if matches!(status, pick_list::Status::Opened { .. }) {
+                    p.accent
+                } else {
+                    p.border
+                },
+                7.,
+            ),
+        })
+        .menu_style(move |_| iced::widget::overlay::menu::Style {
+            text_color: p.text,
+            selected_text_color: p.on_primary,
+            background: p.surface.into(),
+            selected_background: p.primary.into(),
+            border: border(p.border, 7.),
+            shadow: Shadow::default(),
+        })
+        .into()
 }
 pub(super) fn badge(p: Palette, d: &DeviceState) -> View {
     let (ink, label) = match d.connection {

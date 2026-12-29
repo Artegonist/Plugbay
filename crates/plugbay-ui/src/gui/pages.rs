@@ -61,6 +61,14 @@ impl App {
         if add || self.narrow() {
             info = info.push(badge(p, d));
         }
+        if connected(d) && !d.model.single_cell() {
+            let levels = cells(d)
+                .into_iter()
+                .map(|(label, level)| format!("{label} {}", percent(level)))
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            info = info.push(txt(levels, 12, p.secondary));
+        }
         let mut content = row![container(self.visuals.art(d, 48., false)).width(64), info]
             .spacing(12)
             .align_y(Center);
@@ -70,7 +78,7 @@ impl App {
             }
             content = content.push(
                 container(if connected(d) {
-                    charge(p, d.battery.device)
+                    charge(p, browse::battery_level(d))
                 } else {
                     txt("—", 13, p.muted)
                 })
@@ -423,24 +431,44 @@ impl App {
         }
         let filter = segments(
             p,
-            ["Все", "Наушники", "Часы"]
+            Category::ALL
                 .into_iter()
-                .enumerate()
-                .map(|(i, s)| (s, i == self.filter as usize, Message::Filter(i as u8)))
+                .map(|category| {
+                    (
+                        match category {
+                            Category::All => "Все",
+                            Category::Audio => "Наушники",
+                            Category::Watches => "Часы",
+                        },
+                        category == self.browse.category,
+                        Message::Category(category),
+                    )
+                })
                 .collect(),
             false,
         );
-        let q = self.query.trim().to_lowercase();
-        let mut devices = self
-            .state
-            .devices
-            .iter()
-            .filter(|d| {
-                (self.filter == 0 || self.filter == 1 + u8::from(watch(d)))
-                    && d.name.to_lowercase().contains(&q)
-            })
-            .peekable();
-        let results = if devices.peek().is_none() {
+        let devices = self.browse.select(&self.state.devices, &self.query);
+        let mut summary = row![
+            txt(
+                format!(
+                    "Показано: {} из {}",
+                    devices.len(),
+                    self.state.devices.len()
+                ),
+                12,
+                p.muted,
+            ),
+            space().width(Fill)
+        ]
+        .align_y(Center);
+        if self.browse.filtered() || !self.query.trim().is_empty() {
+            summary = summary.push(flat(
+                p,
+                txt("Сбросить фильтры", 12, p.accent),
+                Message::ResetFilters,
+            ));
+        }
+        let results = if devices.is_empty() {
             container(
                 column![
                     glyph(icon!("search"), 32., p.muted),
@@ -459,7 +487,7 @@ impl App {
             .center_y(180)
             .into()
         } else {
-            self.device_list(p, devices, false)
+            self.device_list(p, devices.into_iter(), false)
         };
         column![
             row![
@@ -468,6 +496,17 @@ impl App {
                 control(p, "Добавить", true, Message::Go(Page::Add))
             ]
             .align_y(Center),
+            row![
+                menu(
+                    p,
+                    &ConnectionFilter::ALL,
+                    self.browse.connection,
+                    Message::ConnectionFilter
+                ),
+                menu(p, &Sort::ALL, self.browse.sort, Message::Sort),
+            ]
+            .spacing(12),
+            summary,
             results
         ]
         .spacing(18)

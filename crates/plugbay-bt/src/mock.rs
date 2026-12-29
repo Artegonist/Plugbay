@@ -214,6 +214,9 @@ impl MockTransport {
         let (cmd, payload) = sc::parse(data)?;
         let mut block = vec![0; profile.width];
         block[0] = sc::encode(self.mode);
+        if self.model == DeviceModel::SoundcoreSpaceOne {
+            block[2] = block[0];
+        }
         match (cmd, payload) {
             (sc::STATE, []) => {
                 let mut state = vec![0; 103];
@@ -231,6 +234,9 @@ impl MockTransport {
             }
             (sc::MODE, []) => sc::frame(cmd, &block, false),
             (sc::SET, [m, ..]) if payload.len() == profile.width => {
+                if self.model == DeviceModel::SoundcoreSpaceOne {
+                    check(payload[2] == *m)?;
+                }
                 self.mode = sc::mode(*m)?;
                 sc::frame(cmd, &[], false)
             }

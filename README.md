@@ -63,11 +63,17 @@ The installer puts `plugbay` in `~/.local/bin`. For a system install use `sudo .
 
 Press `⌘ K` or `Ctrl K` to search. Drag a model to rotate it. On the FreeBuds 5i and CMF Buds Pro 2, open the case to see the earbuds lift out. The layout adapts down to 640 × 520. Settings include light and dark themes and reduced motion. Software rendering uses static previews.
 
+In the development branch, the device list combines category and connection filters with search. Search accepts separate words and model names without punctuation, such as `sony xm5` or `WH1000XM5`. Sort by connection, name or lowest earbud/headset charge. Each earbud and case level is visible in the list, and opening a device preserves your search when you return.
+
+| Search and filters · development branch | Compact list · 640 × 520 |
+| :---: | :---: |
+| ![Seven Soundcore profiles with connection filtering and name sorting](docs/screenshots/devices-filtered.webp) | ![Devices sorted by charge with individual earbud and case levels](docs/screenshots/compact-devices.webp) |
+
 ## Supported devices
 
 > **Hardware check:** On a Mac, Plugbay read both earbuds’ battery levels, case charge, ANC mode and EQ preset from a physical pair of **HUAWEI FreeBuds 5i**. Writing settings and the other models have yet to be tested on hardware. [Repeat the read-only check](docs/backend.md#freebuds-5i).
 
-All **73 Bluetooth profiles** in the [catalog](crates/plugbay-core/src/devices.rs) are available in the emulator. Native integrations are experimental. Controls depend on the model and firmware; related models may share an illustration.
+All **75 Bluetooth profiles** in the development [catalog](crates/plugbay-core/src/devices.rs) are available in the emulator. The published **0.1.0** packages contain 73 profiles; **Soundcore Q20i and Space One** are new in source. Native integrations are experimental. Controls depend on the model and firmware; related models may share an illustration.
 
 | Family | Profiles | Connection | Features |
 | --- | ---: | --- | --- |
@@ -76,7 +82,7 @@ All **73 Bluetooth profiles** in the [catalog](crates/plugbay-core/src/devices.r
 | CMF Watch Pro 2 | 1 | BLE GATT, FFF0 | Battery, clock sync, test notification |
 | Sony WH-1000XM4/5/6, WH-CH520/720N | 5 | RFCOMM, MDR v1/v2 | Battery, ANC and EQ according to driver and device capabilities |
 | Samsung Galaxy Buds | 13 | RFCOMM, two SPP variants | Battery, ANC on select models |
-| Soundcore Life Q30, Space One Pro, Space 2, Liberty 4 Pro and Liberty 5 | 5 | RFCOMM | Battery, ANC |
+| Soundcore Q20i, Life Q30, Space One, Space One Pro, Space 2, Liberty 4 Pro and Liberty 5 | 7 | RFCOMM | Battery, ANC |
 | OPPO Enco Air3 Pro, Redmi Buds 5, EarFun Air Pro 4 | 3 | RFCOMM | Battery, ANC |
 | Bose QC35, QC45 and QuietComfort Headphones | 3 | RFCOMM, channel 8 | Battery, model-specific noise modes |
 | JBL TUNE230NC TWS, Wave Buds 2 and TOZO NC9 Pro | 3 | BLE GATT | Battery, ANC. TOZO case level unavailable |

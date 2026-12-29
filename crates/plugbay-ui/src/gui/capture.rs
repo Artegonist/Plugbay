@@ -18,8 +18,17 @@ const SCREENS: &[(&str, Page, &str, Mode)] = &[
     ("nothing-ear-2", Page::Details, "ear2", Mode::Dark),
     ("nothing-ear-a", Page::Details, "ear-a", Mode::Light),
     ("nothing-ear", Page::Details, "ear", Mode::Light),
+    ("soundcore-q20i", Page::Details, "q20i", Mode::Light),
+    (
+        "soundcore-space-one",
+        Page::Details,
+        "space-one",
+        Mode::Dark,
+    ),
     ("settings", Page::Settings, "freebuds", Mode::Light),
     ("devices", Page::Devices, "freebuds", Mode::Light),
+    ("devices-filtered", Page::Devices, "q20i", Mode::Dark),
+    ("compact-devices", Page::Devices, "q20i", Mode::Light),
     ("activity", Page::Activity, "freebuds", Mode::Dark),
     ("add", Page::Add, "freebuds", Mode::Light),
     ("compact", Page::Details, "freebuds", Mode::Dark),
@@ -137,13 +146,24 @@ impl App {
                     (page, model, theme, Finish::Orange)
                 };
                 self.theme.mode = theme;
+                self.browse = Browse::default();
+                self.query.clear();
                 self.selected = Some(DeviceId(format!("mock-{model}")));
                 self.visuals.stop();
                 if model == "watch" {
                     self.visuals.choose(self.selected.clone().unwrap(), finish);
                 }
-                let navigation = self.navigate(page);
+                let mut navigation = self.navigate(page);
                 let name = if posters || poses { "" } else { SCREENS[i].0 };
+                if name == "devices-filtered" {
+                    navigation = navigation
+                        .chain(self.update(Message::Category(Category::Audio)))
+                        .chain(self.update(Message::ConnectionFilter(ConnectionFilter::Connected)))
+                        .chain(self.update(Message::Sort(Sort::Name)))
+                        .chain(self.update(Message::Search("Soundcore".into())));
+                } else if name == "compact-devices" {
+                    navigation = navigation.chain(self.update(Message::Sort(Sort::Battery)));
+                }
                 if name.ends_with("empty-search") {
                     self.query = "несуществующее устройство".into();
                 }
