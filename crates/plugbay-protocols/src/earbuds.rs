@@ -1,8 +1,8 @@
 //! Three unrelated RFCOMM protocols. Only the battery and mode reports are shared.
 use crate::{DeviceDriver, Result, Transport, check, invalid, percent};
 use plugbay_core::{
-    BatteryInfo, Command, DeviceCapabilities, DeviceModel, NoiseControlMode as Mode, Protocol,
-    Report,
+    BatteryInfo, Command, DeviceCapabilities, DeviceModel, NoiseControlMode as Mode, NoiseTuning,
+    Protocol, Report,
 };
 use std::{io::ErrorKind, time::Duration};
 
@@ -76,6 +76,7 @@ pub fn earfun(cmd: u16, data: &[u8], response: bool) -> Result<Vec<u8>> {
 
 pub struct Earbuds {
     protocol: Protocol,
+    tuning: bool,
     seq: u8,
     // Redmi stores one strength per mode. Preserve each one as it is observed.
     strengths: [u8; 3],
@@ -91,6 +92,7 @@ impl Earbuds {
         }
         Ok(Self {
             protocol,
+            tuning: model == DeviceModel::RedmiBuds8Pro,
             seq: 0,
             strengths: [0; 3],
         })
@@ -120,6 +122,12 @@ impl Earbuds {
                 }
                 (Protocol::Rcsp, [0xfe, 0xdc, 0xba, flags, id, hi, lo, data @ .., 0xef]) => {
                     check(usize::from(u16::from_be_bytes([*hi, *lo])) == data.len())?;
+                    // MIWEAR repeats unsolicited requests until they are acknowledged.
+                    // A notification can precede either the SET ack or the GET reply.
+                    if self.tuning && flags & 0xc0 == 0xc0 {
+                        let seq = *data.first().ok_or_else(invalid)?;
+                        link.write(&rcsp(0, *id, &[0, seq])?)?;
+                    }
                     if flags & 0x80 != 0 || *id != cmd as u8 {
                         continue;
                     }
@@ -187,6 +195,60 @@ impl Earbuds {
             _ => Err(ErrorKind::Unsupported.into()),
         }
     }
+    fn adaptive(&mut self, t: &mut dyn Transport) -> Result<bool> {
+        match self.exchange(t, 0xf3, &[0, 0x25])?[..] {
+            [3, 0, 0x25, enabled @ 0..=1] => Ok(enabled == 1),
+            _ => Err(invalid()),
+        }
+    }
+    fn redmi(&mut self, t: &mut dyn Transport, op: Command) -> Result<Report> {
+        // Config 000B is shared with Buds 5; config 0025 and the meaning of
+        // individual levels are specific to Buds 8 Pro. Never write on connect.
+        let set = match op {
+            Command::Anc(m) => Some((m, self.strengths[encode(m) as usize])),
+            Command::Tune(NoiseTuning::Transparency(preset)) => Some((Mode::Transparency, preset)),
+            Command::Tune(setting) => {
+                let auto = setting == NoiseTuning::Adaptive;
+                if self.adaptive(t)? != auto {
+                    self.exchange(t, 0xf2, &[3, 0, 0x25, u8::from(auto)])?;
+                    if self.adaptive(t)? != auto {
+                        return Err(ErrorKind::ConnectionRefused.into());
+                    }
+                }
+                if let NoiseTuning::Anc(level) = setting {
+                    Some((Mode::On, level - 1))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((m, level)) = set {
+            self.exchange(t, 0xf2, &[4, 0, 11, encode(m), level])?;
+        }
+        let [4, 0, 11, value, level] = self.exchange(t, 0xf3, &[0, 11])?[..] else {
+            return Err(invalid());
+        };
+        let current = mode(value)?;
+        let report = match (self.tuning, current, level) {
+            (true, Mode::On, 0..=19) => match self.adaptive(t) {
+                Ok(true) => Report::Tuned(NoiseTuning::Adaptive),
+                Ok(false) => Report::Tuned(NoiseTuning::Anc(level + 1)),
+                // Firmware without 0025 may still support the three basic modes.
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::TimedOut) =>
+                {
+                    Report::Anc(current)
+                }
+                Err(e) => return Err(e),
+            },
+            (true, Mode::Transparency, 0..=2) => Report::Tuned(NoiseTuning::Transparency(level)),
+            (true, Mode::On | Mode::Transparency, _) => return Ok(Report::Anc(current)),
+            _ => Report::Anc(current),
+        };
+        self.strengths[usize::from(value)] = level;
+        Ok(report)
+    }
     fn noise(&mut self, t: &mut dyn Transport, op: Command) -> Result<Mode> {
         match self.protocol {
             Protocol::HeyMelody => {
@@ -199,22 +261,6 @@ impl Earbuds {
                     [1, 1, 0, 1] => Ok(Mode::Transparency),
                     _ => Err(ErrorKind::Unsupported.into()),
                 }
-            }
-            Protocol::Rcsp => {
-                if let Command::Anc(m) = op {
-                    let value = encode(m);
-                    self.exchange(
-                        t,
-                        0xf2,
-                        &[4, 0, 11, value, self.strengths[usize::from(value)]],
-                    )?;
-                }
-                let [4, 0, 11, value, level] = self.exchange(t, 0xf3, &[0, 11])?[..] else {
-                    return Err(invalid());
-                };
-                let current = mode(value)?;
-                self.strengths[usize::from(value)] = level;
-                Ok(current)
             }
             Protocol::EarFun => {
                 // 0314 has no ACK. Firmware can return the old state for up to 2.1s.
@@ -242,12 +288,17 @@ impl DeviceDriver for Earbuds {
         DeviceCapabilities {
             battery: true,
             anc: true,
+            noise_tuning: self.tuning,
             ..Default::default()
         }
     }
     fn execute(&mut self, t: &mut dyn Transport, op: Command) -> Result<Report> {
+        if !self.capabilities().supports(op) {
+            return Err(ErrorKind::Unsupported.into());
+        }
         match op {
             Command::Battery => self.battery(t),
+            _ if self.protocol == Protocol::Rcsp => self.redmi(t, op),
             Command::ReadAnc | Command::Anc(_) => self.noise(t, op).map(Report::Anc),
             _ => Err(ErrorKind::Unsupported.into()),
         }

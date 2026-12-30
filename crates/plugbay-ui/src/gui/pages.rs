@@ -122,6 +122,11 @@ impl App {
             )
         } else if self.demo {
             ("Запуск эмулятора…", "Готовим виртуальные устройства.")
+        } else if self.scanned {
+            (
+                "Устройства не найдены",
+                "Проверьте Bluetooth и сопряжение в системе. Для REDMI Buds 8 Pro откройте кейс и подключите наушники к компьютеру.",
+            )
         } else {
             (
                 "Подключите устройство",
@@ -129,7 +134,14 @@ impl App {
             )
         };
         let mut content = column![
-            glyph(icon!("radar"), 52., p.accent),
+            if searching {
+                glyph(icon!("radar"), 64., p.accent)
+            } else {
+                iced::widget::image(model::Art::Redmi.poster(Finish::Glacier).clone())
+                    .width(190)
+                    .height(190)
+                    .into()
+            },
             bold(heading, 22, p.text),
             text(sub).size(14).color(p.secondary).align_x(Center)
         ]
@@ -138,7 +150,16 @@ impl App {
         .max_width(370);
         if !searching && !self.demo {
             content = content
-                .push(control(p, "Начать поиск", true, Message::Do(Action::Scan)))
+                .push(control(
+                    p,
+                    if self.scanned {
+                        "Повторить поиск"
+                    } else {
+                        "Начать поиск"
+                    },
+                    true,
+                    Message::Do(Action::Scan),
+                ))
                 .push(flat(
                     p,
                     txt("Попробовать эмулятор", 13, p.accent),
@@ -148,15 +169,103 @@ impl App {
         container(content).center_x(Fill).center_y(402).into()
     }
     fn levels(&self, p: Palette, d: &DeviceState) -> View {
-        let mut bar = row![].spacing(15);
+        let mut bar = row![].spacing(20);
         for (label, value) in cells(d) {
+            let n = u16::from(value.unwrap_or(0));
+            let ink = if n <= 20 { p.low } else { p.highlight };
+            let mut gauge = row![];
+            if n > 0 {
+                gauge = gauge.push(
+                    chip(space(), ink, 3.)
+                        .height(5)
+                        .width(iced::Length::FillPortion(n)),
+                );
+            }
+            if n < 100 {
+                gauge = gauge.push(space().width(iced::Length::FillPortion(100 - n)));
+            }
             bar = bar.push(
-                column![txt(label, 12, p.muted), charge(p, value)]
-                    .width(Fill)
-                    .spacing(6),
+                column![
+                    txt(label, 12, p.secondary),
+                    bold(
+                        percent(value),
+                        21,
+                        if value.is_none() {
+                            p.muted
+                        } else if n <= 20 {
+                            p.low
+                        } else {
+                            p.text
+                        }
+                    ),
+                    chip(gauge, p.track, 3.).height(5).width(Fill),
+                ]
+                .width(Fill)
+                .spacing(5),
             );
         }
         bar.into()
+    }
+    fn tuning(&self, p: Palette, d: &DeviceState, value: NoiseTuning, busy: bool) -> View {
+        let tune = |setting| cmd(d, Command::Tune(setting));
+        match value {
+            NoiseTuning::Transparency(selected) => column![
+                bold("Что слышно вокруг", 13, p.text),
+                segments(
+                    p,
+                    [("Обычный", 0), ("Голоса", 1), ("Окружение", 2)]
+                        .into_iter()
+                        .map(|(name, preset)| (
+                            name,
+                            preset == selected,
+                            tune(NoiseTuning::Transparency(preset))
+                        ))
+                        .collect(),
+                    busy
+                )
+            ]
+            .spacing(8)
+            .into(),
+            NoiseTuning::Adaptive => line(
+                p,
+                "Адаптивное подавление",
+                "Уровень выбирают наушники",
+                control(
+                    p,
+                    "Вручную · 10 из 20",
+                    false,
+                    (!busy).then(|| tune(NoiseTuning::Anc(10))),
+                ),
+            ),
+            NoiseTuning::Anc(level) => {
+                let n = self
+                    .anc_preview
+                    .as_ref()
+                    .filter(|(id, _)| *id == d.id)
+                    .map_or(level, |(_, n)| *n);
+                column![
+                    row![
+                        bold(format!("Сила подавления · {n} из 20"), 13, p.text),
+                        space().width(Fill),
+                        press(
+                            p,
+                            txt("Авто", 13, p.accent),
+                            Color::TRANSPARENT,
+                            (!busy).then(|| tune(NoiseTuning::Adaptive))
+                        )
+                        .padding([2, 6])
+                    ]
+                    .align_y(Center),
+                    if busy {
+                        txt("Применяем…", 13, p.muted)
+                    } else {
+                        anc_level(p, d.id.clone(), n)
+                    }
+                ]
+                .spacing(10)
+                .into()
+            }
+        }
     }
     fn controls(&self, p: Palette, d: &DeviceState, detail: bool) -> View {
         let title = if detail {
@@ -166,7 +275,7 @@ impl App {
         };
         let mut content = column![
             column![
-                bold(&d.name, if self.narrow() { 22 } else { 24 }, p.text),
+                bold(&d.name, if self.narrow() { 22 } else { 28 }, p.text),
                 title
             ]
             .spacing(8)
@@ -203,6 +312,12 @@ impl App {
                     ]
                     .spacing(8),
                 );
+            }
+            if let Some(tuning) = d.noise_tuning {
+                let busy = self
+                    .pending
+                    .blocks(&Action::Request(d.id.clone(), Command::ReadAnc));
+                content = content.push(self.tuning(p, d, tuning, busy));
             }
             if d.capabilities.equalizer {
                 let busy = self
@@ -307,10 +422,25 @@ impl App {
         let room = self.content_width() - if self.narrow() { 32. } else { 48. };
         let gap = if self.narrow() { 16. } else { 26. };
         let art_width = ((room - gap) * 0.46).min(room - gap - 356.).max(140.);
-        let size = art_width.min(if detail { 304. } else { 302. });
-        let mut left = column![self.visuals.art(d, size, detail)]
-            .align_x(Center)
-            .spacing(8);
+        let redmi = d.model == Model::RedmiBuds8Pro;
+        let size = (art_width - 6.).min(if redmi { 326. } else { 310. });
+        let stage = container(self.visuals.art(d, size, detail))
+            .width(Fill)
+            .padding([8, 3])
+            .style(move |_| container::Style {
+                background: Some(
+                    iced::gradient::Linear::new(2.6)
+                        .add_stop(0., p.hero)
+                        .add_stop(0.86, p.surface)
+                        .into(),
+                ),
+                border: iced::Border::default().rounded(18.),
+                ..Default::default()
+            });
+        let mut left = column![stage].align_x(Center).spacing(8);
+        if redmi && art_width >= 254. {
+            left = left.push(self.visuals.choices(p, d));
+        }
         if detail && !self.visuals.software {
             let turned = self.visuals.angle.abs() > 0.1;
             let hint = row![
@@ -319,7 +449,7 @@ impl App {
                     if art_width < 270. {
                         "Поворот мышью"
                     } else {
-                        "Потяните для поворота"
+                        "Поверните мышью"
                     },
                     12,
                     p.muted
@@ -377,7 +507,12 @@ impl App {
             };
             left = left.push(actions);
         }
-        let controls = self.controls(p, d, detail);
+        let mut controls = self.controls(p, d, detail);
+        if redmi && art_width < 254. {
+            controls = column![controls, self.visuals.choices(p, d)]
+                .spacing(16)
+                .into();
+        }
         row![left.width(art_width), container(controls).width(Fill)]
             .spacing(gap)
             .align_y(Center)
@@ -387,7 +522,7 @@ impl App {
         let Some(d) = self.current() else {
             return self.empty(p);
         };
-        let mut body = column![self.showcase(p, d, false), space().height(5)].spacing(16);
+        let mut body = column![self.showcase(p, d, false)].spacing(14);
         if self.state.devices.len() > 1 {
             body = body
                 .push(section(

@@ -32,6 +32,7 @@ pub fn identify(name: &str) -> Option<Model> {
         "buds on" => "galaxy buds on",
         "nothing ear (2024)" => "nothing ear",
         "soundcore q30" => "soundcore life q30",
+        "xiaomi redmi buds 8 pro" | "redmi-buds-8-pro" | "redmi buds 8pro" => "redmi buds 8 pro",
         "荣耀earbuds s2" => "honor earbuds s2",
         "荣耀earbuds x10 pro" => "honor earbuds x10 pro",
         n if n.starts_with("cmf watch pro 2-") || n.starts_with("cmf watch pro 2 ") => {
@@ -215,10 +216,18 @@ mod tests {
             "FreeBuds 5i Pro",
             "Soundcore Q20i Pro",
             "Soundcore Space One Plus",
+            "REDMI Buds 8",
+            "REDMI Buds 8 Pro Max",
         ] {
             assert_eq!(identify(name), None);
         }
         assert_eq!(identify("  soundcore Q20i  "), Some(Model::SoundcoreQ20i));
+        assert_eq!(identify(" Redmi Buds 8 Pro "), Some(Model::RedmiBuds8Pro));
+        assert_eq!(identify("redmi-buds-8-pro"), Some(Model::RedmiBuds8Pro));
+        assert_eq!(
+            serial_service(Model::RedmiBuds8Pro).unwrap(),
+            0x0000fd2d_0000_1000_8000_00805f9b34fb
+        );
         assert_eq!(
             identify("soundcore Space One"),
             Some(Model::SoundcoreSpaceOne)

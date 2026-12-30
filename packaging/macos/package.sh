@@ -2,7 +2,7 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-VERSION=${VERSION:-0.1.0}
+VERSION=${VERSION:-0.2.0}
 APP_VERSION=${VERSION#v}
 BUILD_VERSION=${APP_VERSION%%-*}
 BINARY=${BINARY:-"$ROOT/target/release/plugbay"}
@@ -18,6 +18,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 755 "$BINARY" "$APP/Contents/MacOS/plugbay"
 install -m 644 "$ROOT/packaging/macos/Info.plist" "$APP/Contents/Info.plist"
+install -m 644 "$ROOT/packaging/macos/Plugbay.icns" "$APP/Contents/Resources/Plugbay.icns"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_VERSION" "$APP/Contents/Info.plist"
 install -m 644 "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"

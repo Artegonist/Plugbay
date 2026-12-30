@@ -50,7 +50,7 @@ pub(super) fn panel(
         .padding(16)
         .style(move |_| container::Style {
             background: Some(p.surface.into()),
-            border: border(p.border, 12.),
+            border: border(p.border, 14.),
             ..Default::default()
         })
 }
@@ -78,7 +78,7 @@ pub(super) fn press(
     message: impl Into<Option<Message>>,
 ) -> button::Button<'static, Message> {
     button(child)
-        .padding([6, 12])
+        .padding([8, 14])
         .on_press_maybe(message.into())
         .style(move |_, s| {
             let elevated = bg == p.action || bg == p.selection;
@@ -121,7 +121,7 @@ pub(super) fn control(p: Palette, s: &str, primary: bool, msg: impl Into<Option<
     };
     press(
         p,
-        txt(s, 13, ink),
+        bold(s, 13, ink),
         if primary && msg.is_some() {
             p.primary
         } else {
@@ -132,10 +132,10 @@ pub(super) fn control(p: Palette, s: &str, primary: bool, msg: impl Into<Option<
     .into()
 }
 pub(super) fn segments(p: Palette, options: Vec<(&str, bool, Message)>, busy: bool) -> View {
-    let mut bar = row![].spacing(2);
+    let mut bar = row![].spacing(3);
     for (name, selected, msg) in options {
         let ink = if selected {
-            p.text
+            p.on_primary
         } else if busy {
             p.muted
         } else {
@@ -147,13 +147,13 @@ pub(super) fn segments(p: Palette, options: Vec<(&str, bool, Message)>, busy: bo
             txt(name, 12, ink)
         })
         .center_x(Fill)
-        .padding([5, 3]);
+        .padding([8, 2]);
         bar = bar.push(
             press(
                 p,
                 child,
                 if selected {
-                    p.selection
+                    p.primary
                 } else {
                     Color::TRANSPARENT
                 },
@@ -163,7 +163,7 @@ pub(super) fn segments(p: Palette, options: Vec<(&str, bool, Message)>, busy: bo
             .padding(0),
         );
     }
-    chip(bar, p.well, 8.).padding(2).width(Fill).into()
+    chip(bar, p.well, 10.).padding(3).width(Fill).into()
 }
 pub(super) fn menu<T: Copy + Eq + std::fmt::Display + 'static>(
     p: Palette,
@@ -246,7 +246,17 @@ pub(super) fn gauge(p: Palette, d: &DeviceState, index: usize, value: Option<u8>
         Message::Preview(id.clone(), index, v)
     })
     .on_release(Message::CommitLevel)
-    .style(move |theme, status| {
+    .style(slider_style(p))
+    .into()
+}
+pub(super) fn anc_level(p: Palette, id: DeviceId, level: u8) -> View {
+    slider(1..=20, level, move |v| Message::PreviewAnc(id.clone(), v))
+        .on_release(Message::CommitAnc)
+        .style(slider_style(p))
+        .into()
+}
+fn slider_style(p: Palette) -> impl Fn(&IcedTheme, slider::Status) -> slider::Style {
+    move |theme, status| {
         let mut s = slider::default(theme, status).with_circular_handle(8.);
         s.rail.backgrounds = (p.primary.into(), p.track.into());
         s.rail.width = 4.;
@@ -255,8 +265,7 @@ pub(super) fn gauge(p: Palette, d: &DeviceState, index: usize, value: Option<u8>
         s.handle.border_width = 0.8;
         s.handle.border_color = fade(Color::BLACK, 0.23);
         s
-    })
-    .into()
+    }
 }
 pub(super) fn toggle(p: Palette, on: bool, msg: Message) -> View {
     toggler(on)

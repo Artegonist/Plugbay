@@ -74,6 +74,7 @@ devices! {
     NothingEar2, "ear2", "Nothing Ear (2)", Buds, NtLink("B155");
     NothingEarA, "ear-a", "Nothing Ear (a)", Buds, NtLink("B162");
     NothingEar2024, "ear", "Nothing Ear", Buds, NtLink("B171");
+    RedmiBuds8Pro, "redmi-buds-8-pro", "REDMI Buds 8 Pro", Buds, Rcsp;
 
     CmfBuds, "cmf-buds", "CMF Buds", Buds, NtLink("B168");
     CmfBudsPro, "cmf-pro", "CMF Buds Pro", Buds, NtLink("B163");
@@ -204,6 +205,7 @@ impl DeviceModel {
 pub struct DeviceCapabilities {
     pub battery: bool,
     pub anc: bool,
+    pub noise_tuning: bool,
     /// Optional restrictions for devices with fewer than three noise settings.
     pub noise_modes: Option<&'static [super::NoiseControlMode]>,
     pub equalizer: bool,
@@ -229,16 +231,34 @@ pub enum Command {
     ReadEq,
     ReadAnc,
     Anc(super::NoiseControlMode),
+    Tune(NoiseTuning),
     Eq(Equalizer),
     Bass(bool),
     Latency(bool),
     Sync([u8; 8]),
     Notify(u32),
 }
+/// Manual ANC uses human-facing levels; transparency uses the three preset IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseTuning {
+    Anc(u8),
+    Adaptive,
+    Transparency(u8),
+}
+impl NoiseTuning {
+    pub fn mode(self) -> super::NoiseControlMode {
+        match self {
+            Self::Anc(_) | Self::Adaptive => super::NoiseControlMode::On,
+            Self::Transparency(_) => super::NoiseControlMode::Transparency,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Report {
     Battery(super::BatteryInfo),
     Anc(super::NoiseControlMode),
+    Tuned(NoiseTuning),
     Eq(Equalizer),
     Bass(bool),
     Latency(bool),
@@ -251,6 +271,15 @@ impl DeviceCapabilities {
             Battery => self.battery,
             ReadAnc => self.anc,
             Anc(mode) => self.anc && self.noise_modes.is_none_or(|modes| modes.contains(&mode)),
+            Tune(tuning) => {
+                self.noise_tuning
+                    && matches!(
+                        tuning,
+                        NoiseTuning::Anc(1..=20)
+                            | NoiseTuning::Adaptive
+                            | NoiseTuning::Transparency(0..=2)
+                    )
+            }
             ReadEq | Eq(_) => self.equalizer,
             Bass(_) => self.ultra_bass,
             Latency(_) => self.low_latency,

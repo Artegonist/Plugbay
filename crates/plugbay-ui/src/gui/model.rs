@@ -13,6 +13,7 @@ use std::{collections::HashMap, io::Read};
 // Models in one family share GPU geometry and the matching software poster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Art {
+    Redmi,
     Freebuds,
     Cmf,
     Sony,
@@ -32,6 +33,7 @@ impl From<Model> for Art {
     fn from(model: Model) -> Self {
         use Model::*;
         match model {
+            RedmiBuds8Pro => Self::Redmi,
             CmfWatch2Pro => Self::Watch,
             CmfBuds2Pro => Self::Cmf,
             CmfBuds | CmfBudsPro | CmfBuds2 => Self::CmfPair,
@@ -57,6 +59,7 @@ impl From<Model> for Art {
 impl Art {
     fn mesh(self) -> &'static [u8] {
         match self {
+            Self::Redmi => include_bytes!("../../assets/devices/redmi.mesh"),
             Self::Freebuds => include_bytes!("../../assets/devices/freebuds.mesh"),
             Self::Cmf => include_bytes!("../../assets/devices/cmf.mesh"),
             Self::Sony => include_bytes!("../../assets/devices/sony.mesh"),
@@ -73,7 +76,7 @@ impl Art {
             Self::Headset => include_bytes!("../../assets/devices/headset.mesh"),
         }
     }
-    fn poster(self, finish: usize) -> &'static advanced::image::Handle {
+    pub(super) fn poster(self, finish: Finish) -> &'static advanced::image::Handle {
         macro_rules! poster {
             ($file:literal) => {{
                 static IMAGE: std::sync::LazyLock<advanced::image::Handle> =
@@ -87,8 +90,11 @@ impl Art {
             }};
         }
         match self {
-            Self::Watch if finish == 1 => poster!("watch-ash"),
-            Self::Watch if finish == 2 => poster!("watch-orange"),
+            Self::Redmi if finish == Finish::Obsidian => poster!("redmi-black"),
+            Self::Redmi if finish == Finish::Cloud => poster!("redmi-white"),
+            Self::Redmi => poster!("redmi-blue"),
+            Self::Watch if finish == Finish::Ash => poster!("watch-ash"),
+            Self::Watch if finish == Finish::Orange => poster!("watch-orange"),
             Self::Freebuds => poster!("freebuds"),
             Self::Cmf => poster!("cmf"),
             Self::Sony => poster!("sony"),
@@ -113,7 +119,7 @@ pub(super) struct Pose {
     pub size: f32,
     pub matrices: [[f32; 16]; 4],
     pub strap: [f32; 4],
-    pub finish: usize,
+    pub finish: Finish,
     pub interactive: bool,
     pub software: bool,
 }

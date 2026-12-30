@@ -10,12 +10,24 @@ pub(super) enum Step {
     Save(Id, usize, Screenshot),
 }
 const SCREENS: &[(&str, Page, &str, Mode)] = &[
+    (
+        "redmi-buds-8-pro",
+        Page::Details,
+        "redmi-buds-8-pro",
+        Mode::Dark,
+    ),
+    (
+        "compact-redmi",
+        Page::Details,
+        "redmi-buds-8-pro",
+        Mode::Light,
+    ),
     ("phone", Page::Phone, "watch", Mode::Light),
     ("phone-dark", Page::Phone, "watch", Mode::Dark),
     ("compact-phone", Page::Phone, "watch", Mode::Light),
     ("phone-empty", Page::Phone, "watch", Mode::Light),
     ("phone-error", Page::Phone, "watch", Mode::Dark),
-    ("overview", Page::Overview, "freebuds", Mode::Dark),
+    ("overview", Page::Overview, "redmi-buds-8-pro", Mode::Dark),
     ("freebuds-5i", Page::Details, "freebuds", Mode::Light),
     ("cmf-watch-pro-2", Page::Details, "watch", Mode::Dark),
     ("cmf-buds-pro-2", Page::Details, "cmf", Mode::Light),
@@ -66,6 +78,9 @@ const SCREENS: &[(&str, Page, &str, Mode)] = &[
     ),
 ];
 const POSTERS: &[(&str, &str, Finish)] = &[
+    ("redmi-blue", "redmi-buds-8-pro", Finish::Glacier),
+    ("redmi-black", "redmi-buds-8-pro", Finish::Obsidian),
+    ("redmi-white", "redmi-buds-8-pro", Finish::Cloud),
     ("freebuds", "freebuds", Finish::Graphite),
     ("cmf", "cmf", Finish::Graphite),
     ("sony", "xm5", Finish::Graphite),
@@ -82,6 +97,14 @@ const POSTERS: &[(&str, &str, Finish)] = &[
     ("watch-graphite", "watch", Finish::Graphite),
     ("watch-ash", "watch", Finish::Ash),
     ("watch-orange", "watch", Finish::Orange),
+];
+const REDMI_POSES: &[(&str, f32, f32)] = &[
+    ("redmi-closed", 0., 0.),
+    ("redmi-seated", 0.36, 0.),
+    ("redmi-lift", 0.65, 0.),
+    ("redmi-open", 1., 0.),
+    ("redmi-left", 1., -80.),
+    ("redmi-right", 1., 65.),
 ];
 const CMF_POSES: &[(&str, f32, f32)] = &[
     ("cmf-closed", 0., 0.),
@@ -119,13 +142,20 @@ impl App {
         let posters = std::env::var_os("PLUGBAY_POSTERS").is_some();
         let shots = std::env::var_os("PLUGBAY_LID_POSES");
         let poses = shots.is_some();
-        let (subject, sequence) = if shots.as_deref() == Some(std::ffi::OsStr::new("cmf")) {
-            ("cmf", CMF_POSES)
-        } else {
-            ("freebuds", LID_POSES)
+        let (subject, sequence) = match shots.as_deref().and_then(|s| s.to_str()) {
+            Some("cmf") => ("cmf", CMF_POSES),
+            Some("redmi") => ("redmi-buds-8-pro", REDMI_POSES),
+            _ => ("freebuds", LID_POSES),
         };
         match step {
             Step::Show(id, i) => {
+                if posters
+                    && let Some(&(name, ..)) = POSTERS.get(i / 2)
+                    && let Ok(prefix) = std::env::var("PLUGBAY_POSTER_PREFIX")
+                    && !name.starts_with(&prefix)
+                {
+                    return Task::done(Message::Capture(Step::Show(id, i + 2)));
+                }
                 if !posters
                     && !poses
                     && let Some((name, ..)) = SCREENS.get(i)
@@ -163,7 +193,7 @@ impl App {
                 self.query.clear();
                 self.selected = Some(DeviceId(format!("mock-{model}")));
                 self.visuals.stop();
-                if model == "watch" {
+                if model == "watch" || (posters && model == "redmi-buds-8-pro") {
                     self.visuals.choose(self.selected.clone().unwrap(), finish);
                 }
                 let mut navigation = self.navigate(page);

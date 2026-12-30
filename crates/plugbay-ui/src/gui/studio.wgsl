@@ -66,11 +66,23 @@ fn softbox(r: vec3f, direction: vec3f, axis: vec3f, size: vec2f, blur: f32) -> f
         case 26: { coat=vec4f(1.,.08,.08,.16); }
         case 27: { coat=vec4f(.15,.15,.16,.72); }
         case 28: { coat=vec4f(.53,.55,.57,.94); }
+        case 34: { coat=vec4f(scene.strap.rgb,.45); }
+        case 35: { coat=vec4f(scene.strap.rgb*.78,.24); }
+        case 36: { coat=vec4f(scene.strap.rgb*.56,.76); }
+        case 37: {
+            let band = smoothstep(-.95,.18,r.x) * (1. - smoothstep(.35,1.,r.x));
+            return vec4f((.018 + .86*band*band)*(.5+scene.strap.rgb*.61),1.);
+        }
+        case 38: { coat=vec4f(scene.strap.rgb*.88,.13); }
+        case 39: { coat=vec4f(.06,.08,.10,.15); }
+        case 40,41: { return vec4f(1.); }
+        case 42: { coat=vec4f(.055,.068,.083,.68); }
         default: {}
     }
     let key = max(dot(n,normalize(vec3f(-.72,1.,.65))),0.);
     let fill = max(dot(n,normalize(vec3f(1.,.1,.45))),0.);
-    let ao = select(1.,.47+.53*smoothstep(-.38,.52,n.y),s.mat==1);
+    var ao = select(1.,.47+.53*smoothstep(-.38,.52,n.y),s.mat==1);
+    if s.mat==35 { ao = .42 + .58*smoothstep(-.75,.88,n.y); }
     let light = .25 + key * .93 + fill * .42 + .17*n.y;
     let base = pow(coat.rgb,vec3f(2.2))*light*ao;
     let gloss=coat.w;
@@ -82,6 +94,11 @@ fn softbox(r: vec3f, direction: vec3f, axis: vec3f, size: vec2f, blur: f32) -> f
     let rim = pow(1.-clamp(dot(n,v),0.,1.),3.);
     let specular = (gloss*gloss+.027)*strips + rim*(.06+.36*max(.0,n.y)) + .03*gloss*max(r.y,0.);
     var rgb = base + vec3f(.92,.96,1.)*specular*ao;
+    if s.mat==34 {
+        let sweep = smoothstep(-.72,.2,r.x)*(1.-smoothstep(.18,.92,r.x));
+        rgb = base * (.70+.62*sweep) + vec3f(.85,.95,1.)*(specular+.22*rim+.14*sweep);
+        rgb = min(rgb,vec3f(.86)) + .15*max(rgb-.86,vec3f(0.));
+    }
     if s.mat==14 { rgb = mix(rgb,vec3f(.67),dial.r); }
     return vec4f(rgb,1.);
 }

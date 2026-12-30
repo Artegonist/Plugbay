@@ -3421,7 +3421,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugbay-bt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bluer",
  "bluez-async",
@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "plugbay-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "tokio",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "plugbay-history"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -3461,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "plugbay-protocols"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "cbc",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "plugbay-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -3497,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "plugbay-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "chrono",

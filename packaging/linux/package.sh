@@ -7,7 +7,7 @@ case "$ARCH" in
     x86_64|aarch64) ;;
     *) printf 'Unsupported Linux archive architecture: %s\n' "$ARCH" >&2; exit 2 ;;
 esac
-VERSION=${VERSION:-0.1.0}
+VERSION=${VERSION:-0.2.0}
 BINARY=${BINARY:-"$ROOT/target/release/plugbay"}
 OUTPUT_DIR=${OUTPUT_DIR:-"$ROOT/dist"}
 NAME="Plugbay-$VERSION-linux-$ARCH"

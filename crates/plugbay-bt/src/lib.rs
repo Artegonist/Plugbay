@@ -183,6 +183,7 @@ impl DeviceManager {
             connection: Connection::Nearby,
             battery: Default::default(),
             anc: None,
+            noise_tuning: None,
             eq: None,
             bass: None,
             latency: None,
@@ -217,6 +218,7 @@ impl DeviceManager {
             Model::HuaweiFreeBuds5i => [82, 79, 64],
             Model::CmfBuds2Pro => [72, 68, 94],
             Model::SonyXm5 => [86, 0, 0],
+            Model::RedmiBuds8Pro => [94, 89, 62],
             Model::NothingEar2 => [65, 61, 85],
             Model::NothingEarA => [97, 95, 52],
             Model::NothingEar2024 => [44, 42, 73],
@@ -264,6 +266,7 @@ impl DeviceManager {
             return Err(io::ErrorKind::InvalidData.into());
         };
         let mut anc = None;
+        let mut noise_tuning = None;
         let mut eq = None;
         for (enabled, op, name) in [
             (caps.anc, Command::ReadAnc, "Чтение режима шумоподавления"),
@@ -275,6 +278,10 @@ impl DeviceManager {
             step(name);
             match session.request(op) {
                 Ok(Report::Anc(mode)) => anc = Some(mode),
+                Ok(Report::Tuned(tuning)) => {
+                    anc = Some(tuning.mode());
+                    noise_tuning = Some(tuning);
+                }
                 Ok(Report::Eq(preset)) => eq = Some(preset),
                 // An optional setting can time out on firmware that still reports battery.
                 Err(error) if !error.link_lost() => step(&format!("{name}: {}", error.message())),
@@ -288,6 +295,7 @@ impl DeviceManager {
         d.connection = Connection::Connected;
         d.last_sync = Some(now());
         d.anc = anc;
+        d.noise_tuning = noise_tuning;
         d.eq = eq;
         self.sessions.insert(id.clone(), session);
         self.snapshot.log(Event::Battery {
@@ -308,6 +316,7 @@ impl DeviceManager {
         }
         d.connection = Connection::Disconnected;
         d.anc = None;
+        d.noise_tuning = None;
         d.eq = None;
         self.snapshot.log(Event::Connection {
             id: id.clone(),
@@ -321,6 +330,11 @@ impl DeviceManager {
             .ok_or(io::ErrorKind::NotConnected.into())
     }
     fn request(&mut self, id: DeviceId, op: Command) -> Result<()> {
+        if let Command::Tune(tuning) = op
+            && self.device(&id)?.anc != Some(tuning.mode())
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let report = match self.session(&id)?.request(op) {
             Err(e) if e.link_lost() || matches!(e, TransportError::Timeout(_)) => {
                 self.disconnect(&id)?;
@@ -339,11 +353,27 @@ impl DeviceManager {
                 Event::Battery { id, battery }
             }
             Report::Anc(mode) => {
+                d.noise_tuning = None;
                 if d.anc == Some(mode) {
                     return Ok(());
                 }
                 d.anc = Some(mode);
                 Event::NoiseControl { id, mode }
+            }
+            Report::Tuned(tuning) => {
+                if d.noise_tuning == Some(tuning) {
+                    return Ok(());
+                }
+                d.noise_tuning = Some(tuning);
+                let mode = tuning.mode();
+                if d.anc.replace(mode) == Some(mode) {
+                    Event::Setting {
+                        id,
+                        label: "Настройки шумоподавления обновлены".into(),
+                    }
+                } else {
+                    Event::NoiseControl { id, mode }
+                }
             }
             Report::Eq(preset) => {
                 if d.eq == Some(preset) {
@@ -755,6 +785,39 @@ mod tests {
         assert_eq!(reset.snapshot.devices[0].battery.left, Some(82));
     }
 
+    #[test]
+    fn redmi_tuning_survives_polling_and_rejects_inactive_or_unknown_levels() {
+        use plugbay_core::NoiseTuning as T;
+        let mut hub = DeviceManager::new(true).unwrap();
+        let id = DeviceId("mock-redmi-buds-8-pro".into());
+        let tune = |level| Action::Request(id.clone(), Command::Tune(level));
+        for invalid in [T::Anc(0), T::Anc(21), T::Transparency(0)] {
+            assert!(hub.apply(tune(invalid)).is_err());
+        }
+        for level in [T::Anc(1), T::Adaptive, T::Anc(20)] {
+            hub.apply(tune(level)).unwrap();
+            hub.apply(Action::Refresh).unwrap();
+            assert_eq!(hub.device(&id).unwrap().noise_tuning, Some(level));
+        }
+        let mode = |m| Action::Request(id.clone(), Command::Anc(m));
+        hub.apply(mode(Mode::Transparency)).unwrap();
+        hub.apply(tune(T::Transparency(2))).unwrap();
+        assert!(hub.apply(tune(T::Transparency(3))).is_err());
+        hub.apply(mode(Mode::On)).unwrap();
+        assert_eq!(hub.device(&id).unwrap().noise_tuning, Some(T::Anc(20)));
+        hub.apply(mode(Mode::Transparency)).unwrap();
+        assert_eq!(
+            hub.device(&id).unwrap().noise_tuning,
+            Some(T::Transparency(2))
+        );
+        hub.apply(Action::Disconnect(id.clone())).unwrap();
+        assert_eq!(hub.device(&id).unwrap().noise_tuning, None);
+        let old = DeviceId("mock-redmi-5".into());
+        assert!(
+            hub.apply(Action::Request(old, Command::Tune(T::Anc(4))))
+                .is_err()
+        );
+    }
     #[test]
     fn new_soundcore_profiles_read_back_all_noise_modes_and_battery_limits() {
         let mut hub = DeviceManager::new(true).unwrap();

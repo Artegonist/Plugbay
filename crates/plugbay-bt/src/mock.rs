@@ -31,6 +31,8 @@ pub struct MockTransport {
     model: DeviceModel,
     levels: [u8; 3],
     mode: Mode,
+    strength: u8,
+    adaptive: bool,
     preset: Equalizer,
     stage: Stage,
     queue: VecDeque<Vec<u8>>,
@@ -43,6 +45,12 @@ impl MockTransport {
             model,
             levels,
             mode: Mode::On,
+            strength: if model == DeviceModel::RedmiBuds8Pro {
+                13
+            } else {
+                0
+            },
+            adaptive: false,
             preset: if model.listening_modes() {
                 Equalizer::Dirac
             } else {
@@ -272,9 +280,17 @@ impl MockTransport {
             (Protocol::Rcsp, [0xfe, 0xdc, 0xba, 0xc0, cmd, _, _, seq, p @ .., 0xef]) => {
                 let response = match (*cmd, p) {
                     (2, [255, 255, 255, 255]) => vec![0, *seq, 4, 7, l, r, b],
-                    (0xf3, [0, 11]) => vec![0, *seq, 4, 0, 11, mode, 0],
-                    (0xf2, [4, 0, 11, m, _]) => {
+                    (0xf3, [0, 11]) => vec![0, *seq, 4, 0, 11, mode, self.strength],
+                    (0xf3, [0, 0x25]) if self.model == DeviceModel::RedmiBuds8Pro => {
+                        vec![0, *seq, 3, 0, 0x25, u8::from(self.adaptive)]
+                    }
+                    (0xf2, [3, 0, 0x25, v @ 0..=1]) if self.model == DeviceModel::RedmiBuds8Pro => {
+                        self.adaptive = *v == 1;
+                        vec![0, *seq]
+                    }
+                    (0xf2, [4, 0, 11, m, strength]) => {
                         self.mode = h::mode(*m)?;
+                        self.strength = *strength;
                         vec![0, *seq]
                     }
                     _ => return Err(invalid()),

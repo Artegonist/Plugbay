@@ -12,6 +12,9 @@ pub(super) enum Finish {
     Graphite,
     Ash,
     Orange,
+    Glacier,
+    Obsidian,
+    Cloud,
 }
 impl Finish {
     fn color(self) -> [f32; 4] {
@@ -19,6 +22,9 @@ impl Finish {
             Self::Graphite => [0.22, 0.23, 0.25, 0.],
             Self::Ash => [0.77, 0.765, 0.735, 1.],
             Self::Orange => [0.99, 0.32, 0.13, 0.82],
+            Self::Glacier => [0.68, 0.78, 0.84, 0.],
+            Self::Obsidian => [0.17, 0.18, 0.21, 0.],
+            Self::Cloud => [0.94, 0.93, 0.92, 0.],
         }
     }
 }
@@ -85,6 +91,31 @@ fn scale(mm: f32) -> Mat4 {
 fn transforms(model: Art, phase: f32, angle: f32) -> [[f32; 16]; 4] {
     let orbit = ry(angle);
     let pose = match model {
+        Art::Redmi => {
+            let lid = smooth(phase / 0.4);
+            let lift = smooth((phase - 0.32) / 0.58);
+            let turn = smooth((phase - 0.64) / 0.36);
+            let body = scale(77. + lift * 14.)
+                * orbit
+                * rx(-69. + turn * 1.5)
+                * rz(-13.)
+                * shift(0., 0., 3. - 14. * lift);
+            let bud = |side: f32| {
+                let yaw = if side > 0. { 135. } else { -38. };
+                body * shift(
+                    side * (14.6 + 1.8 * turn),
+                    -11. * turn,
+                    2. + 42. * lift + side * 6. * turn,
+                ) * ry(-side * 13. * turn)
+                    * rz(side * 76. * (1. - turn) + yaw * turn)
+            };
+            [
+                body,
+                body * shift(0., 11.6, 0.) * rx(-105. * lid) * shift(0., -11.6, 0.),
+                bud(-1.),
+                bud(1.),
+            ]
+        }
         Art::Freebuds => {
             let lid = smooth(phase / 0.45);
             let lift = smooth((phase - 0.34) / 0.66);
@@ -266,25 +297,47 @@ impl Visuals {
         if self.playing() {
             return;
         }
-        let previous = self.finishes.insert(id.clone(), next).unwrap_or_default();
+        let previous = self
+            .finishes
+            .insert(id.clone(), next)
+            .unwrap_or(match next {
+                Finish::Glacier | Finish::Obsidian | Finish::Cloud => Finish::Glacier,
+                _ => Finish::Graphite,
+            });
         if previous != next {
             self.start(id, Motion::Color(previous), 240);
         }
     }
-    fn finish(&self, d: &DeviceState) -> Finish {
-        self.finishes.get(&d.id).copied().unwrap_or_default()
+    pub fn finish(&self, d: &DeviceState) -> Finish {
+        self.finishes
+            .get(&d.id)
+            .copied()
+            .unwrap_or(if d.model == Model::RedmiBuds8Pro {
+                Finish::Glacier
+            } else {
+                Finish::Graphite
+            })
     }
     pub fn choices(&self, p: Palette, d: &DeviceState) -> View {
-        segments(
-            p,
+        let choices = if d.model == Model::RedmiBuds8Pro {
+            [
+                ("Голубой", Finish::Glacier),
+                ("Чёрный", Finish::Obsidian),
+                ("Белый", Finish::Cloud),
+            ]
+        } else {
             [
                 ("Графит", Finish::Graphite),
                 ("Пепельный", Finish::Ash),
                 ("Оранжевый", Finish::Orange),
             ]
-            .into_iter()
-            .map(|(s, c)| (s, c == self.finish(d), Message::Finish(d.id.clone(), c)))
-            .collect(),
+        };
+        segments(
+            p,
+            choices
+                .into_iter()
+                .map(|(s, c)| (s, c == self.finish(d), Message::Finish(d.id.clone(), c)))
+                .collect(),
             self.playing(),
         )
     }
@@ -329,7 +382,7 @@ impl Visuals {
             size,
             matrices: transforms(model, phase, angle),
             strap,
-            finish: finish as usize,
+            finish,
             interactive: interactive && !self.software,
             software: self.software,
         };

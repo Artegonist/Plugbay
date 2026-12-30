@@ -80,6 +80,43 @@ fn redmi_attributes_and_interleaved_announcements() {
     );
 }
 #[test]
+fn redmi_8_pro_acknowledges_notifications_and_preserves_anc_level() {
+    // MIWEAR 2717:50E3 fields from redmi-buds-bar/PROTOCOL.md; shortened
+    // device-info, with sequence numbers assigned in this conversation.
+    use plugbay_core::NoiseTuning as T;
+    let mut t = packets(&[
+        &hex!("fedcba0002000d00010503271750e30407645fffef"),
+        &hex!("fedcba00f30007000204000b0113ef"),
+        &hex!("fedcba00f30006000303002500ef"),
+        &hex!("fedcbac7f400060504000b0100ef"),
+        &hex!("fedcba00f200020004ef"),
+        &hex!("fedcba00f30007000504000b0200ef"),
+        &hex!("fedcba00f200020006ef"),
+        &hex!("fedcba00f30007000704000b0113ef"),
+        &hex!("fedcba00f30006000803002500ef"),
+    ]);
+    let mut d = Earbuds::new(M::RedmiBuds8Pro).unwrap();
+    let b = battery(&mut d, &mut t);
+    assert_eq!(
+        (b.left, b.right, b.case, b.device),
+        (Some(100), Some(95), None, Some(95))
+    );
+    assert_eq!(
+        d.execute(&mut t, Command::ReadAnc).unwrap(),
+        Report::Tuned(T::Anc(20))
+    );
+    assert_eq!(
+        d.execute(&mut t, Command::Anc(Mode::Transparency)).unwrap(),
+        Report::Tuned(T::Transparency(0))
+    );
+    assert_eq!(t.sent[4], hex!("fedcba00f400020005ef"));
+    assert_eq!(
+        d.execute(&mut t, Command::Anc(Mode::On)).unwrap(),
+        Report::Tuned(T::Anc(20))
+    );
+    assert_eq!(t.sent[6], hex!("fedcbac0f200060604000b0113ef"));
+}
+#[test]
 fn earfun_waits_for_actual_switch() {
     let mut t = packets(&[
         &hex!("ff030002000a83060064"),

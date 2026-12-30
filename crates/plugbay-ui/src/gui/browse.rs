@@ -169,6 +169,7 @@ mod tests {
             },
             capabilities: Default::default(),
             anc: None,
+            noise_tuning: None,
             eq: None,
             bass: None,
             latency: None,

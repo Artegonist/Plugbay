@@ -23,7 +23,7 @@ fn control(action: &Action) -> Option<Control> {
         Action::Simulate(id, _) => Control::Simulation(id.clone()),
         Action::Request(id, op) => match op {
             Command::Battery => Control::Battery(id.clone()),
-            Command::Anc(_) | Command::ReadAnc => Control::Noise(id.clone()),
+            Command::Anc(_) | Command::ReadAnc | Command::Tune(_) => Control::Noise(id.clone()),
             Command::Eq(_) | Command::ReadEq => Control::Eq(id.clone()),
             Command::Sync(_) => Control::Sync(id.clone()),
             Command::Notify(_) => Control::Notification(id.clone()),

@@ -3,6 +3,7 @@
 PLUGBAY_CAPTURE=dist/posters PLUGBAY_POSTERS=1 cargo run --features capture -- --mock
 python3 tools/models/posters.py
 """
+import argparse
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageOps
@@ -18,7 +19,11 @@ def load(path):
     return buffer.crop((w//2-radius, h//2-radius, w//2+radius, h//2+radius)).convert('RGB')
 
 
-for path in sorted((ROOT / 'dist/posters').glob('*-0-*.rgba')):
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('directory', nargs='?', type=Path, default=ROOT / 'dist/posters')
+parser.add_argument('--prefix', default='')
+args = parser.parse_args()
+for path in sorted(args.directory.glob(args.prefix + '*-0-*.rgba')):
     name, size = path.stem.split('-0-')
     black = load(path)
     white = load(path.with_name(f'{name}-1-{size}.rgba'))

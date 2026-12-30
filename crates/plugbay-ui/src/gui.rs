@@ -18,7 +18,7 @@ use iced::{
 use plugbay_bt::{Action, Controller, MockScenario, PLATFORM};
 use plugbay_core::{
     ActivityEvent, Command, Connection, DeviceId, DeviceModel as Model, DeviceState, Equalizer,
-    NoiseControlMode as Noise, Snapshot, now,
+    NoiseControlMode as Noise, NoiseTuning, Snapshot, now,
 };
 use std::time::Duration;
 macro_rules! icon {
@@ -64,6 +64,9 @@ enum Message {
     Completed(u64, Action, Option<String>),
     Preview(DeviceId, usize, u8),
     CommitLevel,
+    PreviewAnc(DeviceId, u8),
+    CommitAnc,
+    OpenResult,
     #[cfg(feature = "capture")]
     Capture(capture::Step),
     Frame(iced::time::Instant),
@@ -100,6 +103,8 @@ struct App {
     #[cfg(feature = "capture")]
     poster: Option<Color>,
     preview: Option<(DeviceId, usize, u8)>,
+    anc_preview: Option<(DeviceId, u8)>,
+    scanned: bool,
     parent: Page,
     hub: Controller,
     state: Snapshot,
@@ -221,6 +226,8 @@ impl App {
             poster: None,
             pending: Pending::default(),
             preview: None,
+            anc_preview: None,
+            scanned: false,
             parent: Page::Overview,
             state: hub.store.snapshot(),
             hub,
@@ -307,6 +314,7 @@ impl App {
         }
         self.visuals.stop();
         self.preview = None;
+        self.anc_preview = None;
         if page == Page::Details
             && let Some(d) = self.current()
             && connected(d)
@@ -342,6 +350,20 @@ impl App {
                     self.preview = Some((id, index, level));
                 }
             }
+            Message::OpenResult => {
+                if let Some(first) = self.browse.select(&self.state.devices, &self.query).first() {
+                    return self.update(select(first));
+                }
+            }
+            Message::PreviewAnc(id, level) => self.anc_preview = Some((id, level)),
+            Message::CommitAnc => {
+                if let Some((id, level)) = self.anc_preview.take() {
+                    return self.update(Message::Do(Action::Request(
+                        id,
+                        Command::Tune(NoiseTuning::Anc(level)),
+                    )));
+                }
+            }
             Message::CommitLevel => {
                 if let Some((id, index, level)) = self.preview.take() {
                     return self.update(Message::Do(Action::Level(id, index, level)));
@@ -350,6 +372,9 @@ impl App {
             Message::Completed(g, action, failure) => {
                 if g == self.generation {
                     self.pending.complete(&action);
+                    if matches!(action, Action::Scan) {
+                        self.scanned = failure.is_none();
+                    }
                     if failure.is_some() && self.state.error.is_none() {
                         self.notice = failure;
                     }
@@ -419,6 +444,7 @@ impl App {
             }
             Message::Search(s) => {
                 self.visuals.stop();
+                self.anc_preview = None;
                 self.query = s;
                 self.filter = 0;
                 self.page = Page::Devices;
@@ -466,6 +492,7 @@ impl App {
                 let navigation = self.navigate(Page::Overview);
                 self.settings = settings;
                 self.demo = demo;
+                self.scanned = false;
                 self.phone = if demo {
                     phone::State::demo()
                 } else {
@@ -579,6 +606,13 @@ impl App {
             .devices
             .iter()
             .find(|d| Some(&d.id) == self.selected.as_ref())
+            .or_else(|| {
+                self.state
+                    .devices
+                    .iter()
+                    .find(|d| connected(d) && d.model == Model::RedmiBuds8Pro)
+            })
+            .or_else(|| self.state.devices.iter().find(|d| connected(d)))
             .or_else(|| self.state.devices.first())
     }
     fn view(&self) -> Element<'_, Message> {
@@ -594,24 +628,6 @@ impl App {
         let p = self.theme.palette();
         let inset = if self.narrow() { 16 } else { 24 };
         let mut body = column![].spacing(16).padding(inset).width(Fill);
-        if self.demo {
-            body = body.push(
-                panel(
-                    p,
-                    row![
-                        glyph(icon!("info"), 16., p.accent),
-                        txt(
-                            "Эмулятор · показания и ответы синтетические",
-                            12,
-                            p.secondary
-                        )
-                    ]
-                    .spacing(8)
-                    .align_y(Center),
-                )
-                .padding([9, 12]),
-            );
-        }
         if let Some(error) = self.notice.as_ref().or(self.state.error.as_ref()) {
             body = body.push(
                 chip(txt(error, 14, p.low), fade(p.low, 0.09), 12.)
@@ -666,27 +682,38 @@ impl App {
         }
         nav = nav.push(container(top).center_y(56).padding([0, 4]));
         if !compact {
-            nav = nav.push(container(bold("Plugbay", 19, p.text)).padding([9, 10]));
+            nav = nav.push(
+                container(
+                    row![
+                        chip(glyph(icon!("sound"), 21., p.on_primary), p.primary, 9.).padding(5),
+                        bold("Plugbay", 21, p.text)
+                    ]
+                    .align_y(Center)
+                    .spacing(10),
+                )
+                .padding([11, 10]),
+            );
         }
-        let entry = |data, color, caption: &str, active, msg| {
-            let mut content = row![glyph(data, 19., if active { p.on_primary } else { color })]
-                .spacing(9)
-                .align_y(Center);
+        let entry = |icon: View, caption: &str, active, msg, device: bool| {
+            let mut content = row![icon].spacing(9).align_y(Center);
             if !compact {
-                content =
-                    content.push(txt(caption, 14, if active { p.on_primary } else { p.text }));
+                content = content.push(if active {
+                    bold(caption, 13, p.accent)
+                } else {
+                    txt(caption, 13, p.text)
+                });
             }
             let button = press(
                 p,
                 content,
                 if active {
-                    p.primary
+                    p.selection
                 } else {
                     Color::TRANSPARENT
                 },
                 msg,
             )
-            .padding([8, 10])
+            .padding(if device { [4, 5] } else { [8, 10] })
             .width(Fill);
             if compact {
                 iced::widget::tooltip(
@@ -706,11 +733,19 @@ impl App {
             (Page::Phone, icon!("watch"), "С телефона"),
         ] {
             nav = nav.push(entry(
-                data,
-                p.accent,
+                glyph(
+                    data,
+                    19.,
+                    if self.page == page {
+                        p.accent
+                    } else {
+                        p.secondary
+                    },
+                ),
                 name,
                 self.page == page,
                 Message::Go(page),
+                false,
             ));
         }
         if !self.state.devices.is_empty() {
@@ -722,19 +757,17 @@ impl App {
             let mut list = column![].spacing(3).padding(iced::Padding::ZERO.right(6));
             for d in &self.state.devices {
                 let title = d.name.trim_start_matches("HUAWEI ");
-                let icon = match d.model.form() {
-                    plugbay_core::Form::Watch => icon!("watch"),
-                    plugbay_core::Form::Headphones | plugbay_core::Form::Neckband => {
-                        icon!("headset")
-                    }
-                    _ => icon!("buds"),
-                };
+                let thumbnail = model::Art::from(d.model).poster(self.visuals.finish(d));
                 list = list.push(entry(
-                    icon,
-                    if connected(d) { p.secondary } else { p.muted },
+                    iced::widget::image(thumbnail.clone())
+                        .width(28)
+                        .height(28)
+                        .opacity(if connected(d) { 1. } else { 0.55_f32 })
+                        .into(),
                     title,
                     self.page == Page::Details && self.selected.as_ref() == Some(&d.id),
                     select(d),
+                    true,
                 ));
             }
             nav = nav.push(
@@ -750,11 +783,11 @@ impl App {
         }
         nav = nav
             .push(entry(
-                icon!("settings"),
-                p.secondary,
+                glyph(icon!("settings"), 19., p.secondary),
                 "Настройки",
                 self.page == Page::Settings,
                 Message::Go(Page::Settings),
+                false,
             ))
             .push(space().height(6))
             .push(rule(p));
@@ -811,8 +844,29 @@ impl App {
             Page::Phone => "Часы с телефона",
         };
         bar = bar.push(bold(title, 17, p.text)).push(space().width(Fill));
-        if self.demo && self.compact() && !self.narrow() {
-            bar = bar.push(txt("Эмулятор", 12, p.muted));
+        if self.demo {
+            bar = bar.push(
+                press(
+                    p,
+                    row![
+                        dot(p.nearby, 6.),
+                        txt(
+                            if self.narrow() {
+                                "Эмулятор"
+                            } else {
+                                "Эмулятор · тестовые данные"
+                            },
+                            12,
+                            p.nearby
+                        )
+                    ]
+                    .align_y(Center)
+                    .spacing(7),
+                    fade(p.nearby, 0.09),
+                    Message::Go(Page::Add),
+                )
+                .padding([6, 9]),
+            );
         }
         let search = text_input("Поиск устройств", &self.query)
             .id("search")
@@ -820,6 +874,7 @@ impl App {
             .padding([5, 2])
             .width(Fill)
             .on_input(Message::Search)
+            .on_submit(Message::OpenResult)
             .style(move |_, status| text_input::Style {
                 background: Color::TRANSPARENT.into(),
                 border: iced::Border::default().rounded(4.).width(1.).color(

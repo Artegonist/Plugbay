@@ -40,6 +40,8 @@ pub struct DeviceState {
     pub connection: Connection,
     pub battery: BatteryInfo,
     pub anc: Option<NoiseControlMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_tuning: Option<NoiseTuning>,
     pub eq: Option<Equalizer>,
     pub bass: Option<bool>,
     pub latency: Option<bool>,
