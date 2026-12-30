@@ -30,6 +30,9 @@ install -m 644 "$ROOT/packaging/linux/plugbay.svg" "$PACKAGE/share/icons/hicolor
 install -m 755 "$ROOT/packaging/linux/install.sh" "$PACKAGE/install.sh"
 install -m 644 "$ROOT/README.md" "$PACKAGE/share/doc/plugbay/README.md"
 install -m 644 "$ROOT/README.ru.md" "$PACKAGE/share/doc/plugbay/README.ru.md"
+mkdir -p "$PACKAGE/share/doc/plugbay/docs/screenshots"
+install -m 644 "$ROOT"/docs/screenshots/*.webp "$ROOT"/docs/screenshots/*.png "$PACKAGE/share/doc/plugbay/docs/screenshots/"
+install -m 644 "$ROOT"/docs/*.md "$PACKAGE/share/doc/plugbay/docs/"
 install -m 644 "$ROOT/LICENSE" "$PACKAGE/share/doc/plugbay/LICENSE"
 install -m 644 "$ROOT/examples/bloodsnow.toml" "$PACKAGE/share/doc/plugbay/bloodsnow.toml"
 
