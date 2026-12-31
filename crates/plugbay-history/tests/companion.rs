@@ -121,3 +121,83 @@ fn newer_pulse_keeps_its_phone_calendar_day_even_when_steps_are_older() {
         Some(1500)
     );
 }
+
+#[test]
+fn broken_neighbor_rolls_back_the_entire_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("history.db");
+    import_companion(EXAMPLE, &archive).unwrap();
+    let db = rusqlite::Connection::open(&archive).unwrap();
+    db.execute("INSERT INTO watch_history VALUES('other','{')", [])
+        .unwrap();
+    let mut updated = example();
+    updated["days"][0]["steps"] = 8000.into();
+    assert!(import_companion(&serde_json::to_vec(&updated).unwrap(), &archive).is_err());
+    db.execute("DELETE FROM watch_history WHERE source_id='other'", [])
+        .unwrap();
+    assert_eq!(
+        load(&archive).unwrap().watches[0].steps.unwrap().value,
+        1500
+    );
+}
+
+#[test]
+fn parallel_imports_do_not_lose_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("history.db");
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|pool| {
+        for index in 0..4 {
+            let gate = &barrier;
+            let path = &archive;
+            pool.spawn(move || {
+                let mut value = example();
+                value["source"]["app_id"] = format!("test.parallel.{index}").into();
+                gate.wait();
+                import_companion(&serde_json::to_vec(&value).unwrap(), path).unwrap();
+            });
+        }
+    });
+    assert_eq!(load(&archive).unwrap().watches.len(), 4);
+}
+
+#[test]
+fn partial_night_keeps_both_tails_and_rebuilds_one_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("history.db");
+    let mut value = example();
+    let start = value["sleep_stages"][0]["start"].as_i64().unwrap();
+    value["sleep_stages"].as_array_mut().unwrap().truncate(1);
+    import_companion(&serde_json::to_vec(&value).unwrap(), &archive).unwrap();
+    value["days"] = serde_json::json!([]);
+    value["heart_rate"] = serde_json::json!([]);
+    value["period"] = serde_json::json!({"start":start+600_000,"end":start+1_200_000});
+    value["sleep_stages"] =
+        serde_json::json!([{"start":start+600_000,"end":start+1_200_000,"kind":4}]);
+    for _ in 0..2 {
+        let dashboard = import_companion(&serde_json::to_vec(&value).unwrap(), &archive).unwrap();
+        let sleep = dashboard.watches[0].sleep.as_ref().unwrap();
+        assert_eq!((sleep.start, sleep.end), (start, start + 3_600_000));
+        assert_eq!(sleep.recorded_seconds, Some(3000));
+        assert_eq!(dashboard.watches[0].records, 6);
+    }
+}
+
+#[test]
+fn corrupt_archived_duration_is_rejected_before_summary_or_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("history.db");
+    import_companion(EXAMPLE, &archive).unwrap();
+    let db = rusqlite::Connection::open(&archive).unwrap();
+    let raw: String = db
+        .query_row("SELECT payload FROM watch_history", [], |r| r.get(0))
+        .unwrap();
+    let mut value: Value = serde_json::from_str(&raw).unwrap();
+    let span = serde_json::json!({"start":i64::MIN,"end":i64::MAX});
+    value["sleep_sessions"][0] = span.clone();
+    value["sleep_stages"][0]["interval"] = span;
+    db.execute("UPDATE watch_history SET payload=?1", [value.to_string()])
+        .unwrap();
+    assert!(load(&archive).is_err());
+    assert!(import_companion(EXAMPLE, &archive).is_err());
+}

@@ -194,3 +194,34 @@ fn missing_values_are_not_zero_and_invalid_times_are_skipped() {
     assert_eq!(watch.skipped, 1);
     assert_eq!(watch.days.iter().filter(|d| d.steps.is_some()).count(), 1);
 }
+
+#[test]
+fn conflicting_identifiers_never_overwrite_another_watch() {
+    let (dir, path, db) = fixture();
+    let archive = dir.path().join("archive.db");
+    activity(&db, 1, T, 1000, 60);
+    activity(&db, 2, T, 9000, 80);
+    import(&path, &archive).unwrap();
+    let before = std::fs::read(&archive).unwrap();
+    for id in [
+        "synthetic-a",
+        "companion:00000000-0000-4000-8000-000000000001:test",
+    ] {
+        db.execute("UPDATE DEVICE SET IDENTIFIER=?1 WHERE _id=2", [id])
+            .unwrap();
+        assert!(import(&path, &archive).is_err());
+        assert_eq!(std::fs::read(&archive).unwrap(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_link_to_export_cannot_be_used_as_archive() {
+    let (dir, path, db) = fixture();
+    activity(&db, 1, T, 123, 65);
+    let archive = dir.path().join("alias.db");
+    std::fs::hard_link(&path, &archive).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(import(&path, &archive).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}

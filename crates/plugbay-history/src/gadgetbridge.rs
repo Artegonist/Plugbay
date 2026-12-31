@@ -4,7 +4,7 @@ use crate::{
 };
 use rusqlite::{Connection, OpenFlags, limits::Limit};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::Path,
@@ -98,9 +98,13 @@ pub(crate) fn read(path: &Path) -> Result<Vec<DeviceHistory>> {
     let imported_at = chrono::Utc::now().timestamp_millis();
     let mut output = Vec::new();
     let mut total = 0;
+    let mut identifiers = BTreeSet::new();
     for (device, identifier, name) in devices {
-        if identifier.is_empty() || identifier.len() > 256 || name.len() > 512 {
+        if identifier.trim().is_empty() || identifier.len() > 256 || name.len() > 512 {
             return Err("Некорректное описание часов в экспорте".into());
+        }
+        if identifier.starts_with("companion:") || !identifiers.insert(identifier.clone()) {
+            return Err("Конфликт идентификаторов источников в экспорте Gadgetbridge".into());
         }
         let mut history = DeviceHistory {
             id: identifier,

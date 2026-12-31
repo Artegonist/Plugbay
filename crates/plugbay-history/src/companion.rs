@@ -70,15 +70,29 @@ fn time(value: i64) -> bool {
     (MIN_TIME..MAX_TIME).contains(&value)
 }
 
+/// Companion v1 uses a UUID in 8-4-4-4-12 form, independent of letter case.
+pub fn valid_installation_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, b)| match index {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 impl CompanionSnapshot {
     pub fn parse(data: &[u8]) -> Result<Self> {
+        let (snapshot, _) = Self::validated(data)?;
+        Ok(snapshot)
+    }
+
+    fn validated(data: &[u8]) -> Result<(Self, DeviceHistory)> {
         if data.len() > MAX_BODY {
             return Err("Пакет Companion больше 2 МБ".into());
         }
         let value: Self = serde_json::from_slice(data)
             .map_err(|_| "Некорректный JSON Plugbay Companion".to_string())?;
-        value.history()?;
-        Ok(value)
+        let history = value.history()?;
+        Ok((value, history))
     }
 
     fn history(&self) -> Result<DeviceHistory> {
@@ -88,11 +102,7 @@ impl CompanionSnapshot {
             return Err("Время снимка из будущего. Проверьте дату на телефоне и компьютере".into());
         }
         if self.version != 1
-            || self.installation_id.len() != 36
-            || !self
-                .installation_id
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == '-')
+            || !valid_installation_id(&self.installation_id)
             || !matches!(self.source.platform.as_str(), "ios" | "android")
             || !valid_text(&self.source.app_id, 180)
             || !valid_text(&self.source.name, 180)
@@ -167,17 +177,7 @@ impl CompanionSnapshot {
             );
         }
         let sleep_stages: Vec<_> = stages.into_values().collect();
-        let mut sessions: Vec<Interval> = Vec::new();
-        for stage in sleep_stages.iter().filter(|s| s.kind != 4) {
-            if let Some(last) = sessions.last_mut()
-                && stage.interval.start - last.end <= 5_400_000
-                && stage.interval.end - last.start <= 129_600_000
-            {
-                last.end = last.end.max(stage.interval.end);
-            } else {
-                sessions.push(stage.interval);
-            }
-        }
+        let sessions = sleep_sessions(&sleep_stages);
         let history = DeviceHistory {
             id: format!(
                 "companion:{}:{}",
@@ -213,21 +213,60 @@ impl CompanionSnapshot {
     }
 }
 
+/// A validated v1 snapshot. Identity can be checked before any archive I/O;
+/// saving consumes exactly the measurements that passed validation.
+pub struct PreparedCompanion {
+    installation_id: String,
+    period: Period,
+    history: DeviceHistory,
+}
+impl PreparedCompanion {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let (snapshot, history) = CompanionSnapshot::validated(data)?;
+        Ok(Self {
+            installation_id: snapshot.installation_id,
+            period: snapshot.period,
+            history,
+        })
+    }
+    pub fn installation_id(&self) -> &str {
+        &self.installation_id
+    }
+    pub fn save(self, archive: &Path) -> Result<Dashboard> {
+        storage::save(
+            vec![self.history],
+            archive,
+            Some((self.period.start, self.period.end)),
+        )
+    }
+}
+
 pub fn inspect_companion(data: &[u8]) -> Result<Dashboard> {
-    let snapshot = CompanionSnapshot::parse(data)?;
+    let snapshot = PreparedCompanion::parse(data)?;
     Ok(Dashboard {
         experimental: true,
-        watches: vec![snapshot.history()?.summary()],
+        watches: vec![snapshot.history.summary()],
     })
 }
 
 pub fn import_companion(data: &[u8], archive: &Path) -> Result<Dashboard> {
-    let snapshot = CompanionSnapshot::parse(data)?;
-    storage::save(
-        vec![snapshot.history()?],
-        archive,
-        Some((snapshot.period.start, snapshot.period.end)),
-    )
+    PreparedCompanion::parse(data)?.save(archive)
+}
+
+// Input is sorted by (start, end, kind); an awake stage never starts a session.
+fn sleep_sessions(sleep_stages: &[Stage]) -> Vec<Interval> {
+    let mut sessions: Vec<Interval> = Vec::new();
+    for stage in sleep_stages.iter().filter(|s| s.kind != 4) {
+        if let Some(last) = sessions.last_mut()
+            && stage.interval.start <= last.end.saturating_add(5_400_000)
+            && stage.interval.end <= last.start.saturating_add(129_600_000)
+        {
+            last.end = last.end.max(stage.interval.end);
+        } else {
+            sessions.push(stage.interval);
+        }
+    }
+    sessions
 }
 
 pub(crate) fn merge(
@@ -255,17 +294,41 @@ pub(crate) fn merge(
             .filter(|r| !replace_heart || r.timestamp < start || r.timestamp > end),
     );
     new.heart_rate.sort_by_key(|r| r.timestamp);
-    let replace_sleep = !new.sleep_stages.is_empty();
-    new.sleep_stages.extend(
-        old.sleep_stages
+    if new.sleep_stages.is_empty() {
+        new.sleep_stages = old.sleep_stages;
+        new.sleep_sessions = old.sleep_sessions;
+    } else {
+        // A phone replaces [start, end), not the parts of an older night outside it.
+        // A stage in the new export may itself straddle either boundary.
+        let mut stages: BTreeSet<_> = new
+            .sleep_stages
+            .iter()
+            .map(|s| (s.interval.start, s.interval.end, s.kind))
+            .collect();
+        for Stage {
+            interval: span,
+            kind,
+        } in old.sleep_stages
+        {
+            if stages.contains(&(span.start, span.end, kind)) {
+                continue;
+            }
+            if span.start < start {
+                stages.insert((span.start, span.end.min(start), kind));
+            }
+            if span.end > end {
+                stages.insert((span.start.max(end), span.end, kind));
+            }
+        }
+        new.sleep_stages = stages
             .into_iter()
-            .filter(|s| !replace_sleep || s.interval.end <= start || s.interval.start >= end),
-    );
-    new.sleep_sessions.extend(
-        old.sleep_sessions
-            .into_iter()
-            .filter(|s| !replace_sleep || s.end <= start || s.start >= end),
-    );
+            .map(|(start, end, kind)| Stage {
+                interval: Interval { start, end },
+                kind,
+            })
+            .collect();
+        new.sleep_sessions = sleep_sessions(&new.sleep_stages);
+    }
     if new.records() > crate::gadgetbridge::MAX_RECORDS {
         return Err("В истории источника больше 500 000 измерений".into());
     }

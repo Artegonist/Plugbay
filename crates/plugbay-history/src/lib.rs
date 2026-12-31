@@ -5,9 +5,12 @@ mod gadgetbridge;
 mod model;
 mod storage;
 
-pub use companion::{CompanionSnapshot, import_companion, inspect_companion};
+pub use companion::{
+    CompanionSnapshot, PreparedCompanion, import_companion, inspect_companion,
+    valid_installation_id,
+};
 pub use gadgetbridge::inspect;
 pub use model::{Dashboard, Day, Reading, Sleep, Watch};
-pub use storage::{import, load};
+pub use storage::{import, load, read_companion_file};
 
 pub type Result<T> = std::result::Result<T, String>;

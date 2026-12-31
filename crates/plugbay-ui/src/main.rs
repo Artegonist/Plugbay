@@ -113,14 +113,7 @@ fn status(mock: &DeviceManager) -> Status {
 
 fn run(args: Args) -> Result<(), String> {
     if let Some(Command::Companion { file, json }) = &args.command {
-        if std::fs::metadata(file)
-            .map_err(|_| "Не удалось открыть JSON Companion")?
-            .len()
-            > 2 * 1024 * 1024
-        {
-            return Err("Пакет Companion больше 2 МБ".into());
-        }
-        let data = std::fs::read(file).map_err(|_| "Не удалось прочитать JSON Companion")?;
+        let data = plugbay_history::read_companion_file(file)?;
         let history = plugbay_history::inspect_companion(&data)?;
         if *json {
             println!(
