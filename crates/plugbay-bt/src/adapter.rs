@@ -121,82 +121,153 @@ pub fn select_serial_service(
 /// RFCOMM reads and GATT notifications can split or combine messages.
 pub struct Frames {
     model: Model,
-    pub(crate) bytes: Vec<u8>,
+    bytes: Vec<u8>,
+    offset: usize,
+    proof_crc: Option<[u8; 4]>,
 }
 impl Frames {
     pub fn new(model: Model) -> Self {
         Self {
             model,
             bytes: Vec::new(),
+            offset: 0,
+            proof_crc: None,
         }
     }
     /// Append a fragment without allowing an unbounded pending frame.
     pub fn push(&mut self, fragment: &[u8]) -> Result<()> {
-        check(fragment.len() <= 16384 - self.bytes.len().min(16384))?;
+        const MAX_PENDING: usize = 16 * 1024;
+        if fragment.len() > MAX_PENDING - (self.bytes.len() - self.offset) {
+            self.clear();
+            return Err(plugbay_protocols::invalid());
+        }
+        if self.offset > 0
+            && self.bytes.len() + fragment.len() > self.bytes.capacity().min(MAX_PENDING)
+        {
+            self.bytes.drain(..self.offset);
+            self.offset = 0;
+        }
         self.bytes.extend_from_slice(fragment);
         Ok(())
     }
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.offset = 0;
+        self.proof_crc = None;
+    }
     pub fn take(&mut self) -> Result<Option<Vec<u8>>> {
-        let b = &mut self.bytes;
-        check(b.len() <= 16384)?;
-        let protocol = self.model.protocol();
-        if matches!(protocol, Protocol::MdrV1 | Protocol::MdrV2) {
-            check(b.is_empty() || b[0] == 0x3e)?;
-            if let Some(end) = b.iter().position(|&v| v == 0x3c) {
-                check(end <= 8207)?;
-                return Ok(Some(b.drain(..=end).collect()));
-            }
-            check(b.len() <= 8207)?;
-            return Ok(None);
-        }
-        if protocol == Protocol::Bose {
-            if b.len() < 4 {
+        let pending = &self.bytes[self.offset..];
+        if let Some(crc) = self.proof_crc {
+            if pending.len() < 4 && crc.starts_with(pending) {
                 return Ok(None);
             }
-            let size = 4 + usize::from(b[3]);
-            return Ok((b.len() >= size).then(|| b.drain(..size).collect()));
+            if pending.starts_with(&crc) {
+                self.offset += 4;
+            }
+            self.proof_crc = None;
         }
-        let (sync, head) = match protocol {
-            Protocol::HeyMelody => (0xaa, 2),
-            Protocol::Rcsp => (0xfe, 7),
-            Protocol::EarFun => (0xff, 8),
-            Protocol::Watch => (0xf5, 11),
-            Protocol::Huawei(_) => (0x5a, 6),
-            Protocol::GalaxyStandard | Protocol::GalaxyNew => (0xfd, 3),
-            Protocol::Soundcore => (if b.first() == Some(&8) { 8 } else { 9 }, 9),
-            Protocol::NtLink(_) => (0x55, 8),
-            _ => return Err(std::io::ErrorKind::Unsupported.into()),
+        let pending = &self.bytes[self.offset..];
+        let size = match frame_size(self.model.protocol(), pending) {
+            Ok(Some(size)) if pending.len() >= size => size,
+            Ok(_) => return Ok(None),
+            Err(error) => {
+                // No reliable frame boundary remains. Do not retry the same bad header forever.
+                self.clear();
+                return Err(error);
+            }
         };
-        if b.len() < head {
+        let frame = pending[..size].to_vec();
+        if self.model.protocol() == Protocol::Watch && size == 59 {
+            self.proof_crc = plugbay_protocols::cmf_watch::omitted_proof_crc(&frame);
+        }
+        self.offset += size;
+        if self.offset == self.bytes.len() {
+            self.bytes.clear();
+            self.offset = 0;
+        }
+        Ok(Some(frame))
+    }
+}
+
+// The transport owns buffering; the length calculation never reads beyond a header.
+fn frame_size(protocol: Protocol, b: &[u8]) -> Result<Option<usize>> {
+    if matches!(protocol, Protocol::MdrV1 | Protocol::MdrV2) {
+        check(b.is_empty() || b[0] == 0x3e)?;
+        if let Some(end) = b.iter().position(|&v| v == 0x3c) {
+            check(end <= 8207)?;
+            return Ok(Some(end + 1));
+        }
+        check(b.len() <= 8207)?;
+        return Ok(None);
+    }
+    if protocol == Protocol::Bose {
+        if b.len() < 4 {
             return Ok(None);
         }
-        check(b[0] == sync)?;
-        let len = || usize::from(u16::from_be_bytes([b[1], b[2]]));
-        let size = match protocol {
-            Protocol::HeyMelody => {
-                check((7..128).contains(&b[1]))?;
-                usize::from(b[1]) + 2
-            }
-            Protocol::Rcsp => usize::from(u16::from_be_bytes([b[5], b[6]])) + 8,
-            Protocol::EarFun => usize::from(b[3]) + 8,
-            Protocol::Huawei(_) => len() + 5,
-            Protocol::GalaxyStandard | Protocol::GalaxyNew => {
-                usize::from(u16::from_le_bytes([b[1], b[2]]) & 0x3ff) + 4
-            }
-            Protocol::Soundcore => usize::from(u16::from_le_bytes([b[7], b[8]])),
-            Protocol::Watch => {
-                let proof = b[3..5] == [255, 255] && b[9..11] == [0, 0x48];
-                len() + 11 - if proof { 4 } else { 0 }
-            }
-            Protocol::NtLink(_) => {
-                usize::from(u16::from_le_bytes([b[5], b[6]]))
-                    + if b[1] & 0x20 == 0 { 8 } else { 10 }
-            }
-            _ => unreachable!(),
-        };
-        check((head..=4123).contains(&size))?;
-        Ok((b.len() >= size).then(|| b.drain(..size).collect()))
+        let size = 4 + usize::from(b[3]);
+        return Ok(Some(size));
     }
+    let (sync, head) = match protocol {
+        Protocol::HeyMelody => (0xaa, 2),
+        Protocol::Rcsp => (0xfe, 7),
+        Protocol::EarFun => (0xff, 8),
+        Protocol::Watch => (0xf5, 11),
+        Protocol::Huawei(_) => (0x5a, 6),
+        Protocol::GalaxyStandard | Protocol::GalaxyNew => (0xfd, 3),
+        Protocol::Soundcore => (if b.first() == Some(&8) { 8 } else { 9 }, 9),
+        Protocol::NtLink(_) => (0x55, 8),
+        _ => return Err(std::io::ErrorKind::Unsupported.into()),
+    };
+    check(b.is_empty() || b[0] == sync)?;
+    if b.len() < head {
+        return Ok(None);
+    }
+    let len = || usize::from(u16::from_be_bytes([b[1], b[2]]));
+    let size = match protocol {
+        Protocol::HeyMelody => {
+            check((7..128).contains(&b[1]))?;
+            usize::from(b[1]) + 2
+        }
+        Protocol::Rcsp => {
+            check(b[1..3] == [0xdc, 0xba])?;
+            let payload = usize::from(u16::from_be_bytes([b[5], b[6]]));
+            check(payload <= 4096)?;
+            payload + 8
+        }
+        Protocol::EarFun => usize::from(b[3]) + 8,
+        Protocol::Huawei(_) => {
+            check(b[3] == 0 && (3..=4093).contains(&len()))?;
+            len() + 5
+        }
+        Protocol::GalaxyStandard | Protocol::GalaxyNew => {
+            let length = usize::from(u16::from_le_bytes([b[1], b[2]]) & 0x3ff);
+            check(length >= 3)?;
+            length + 4
+        }
+        Protocol::Soundcore => {
+            let length = usize::from(u16::from_le_bytes([b[7], b[8]]));
+            check((10..=4106).contains(&length))?;
+            length
+        }
+        Protocol::Watch => {
+            check(len() >= 4 && b[5..9] == [0, 1, 0, 1])?;
+            if let Some(short) = b.get(..59)
+                && let Some(crc) = plugbay_protocols::cmf_watch::omitted_proof_crc(short)
+                && (b.len() == 59 || (b[59] == sync && !b[59..].starts_with(&crc)))
+            {
+                return Ok(Some(59));
+            }
+            len() + 11
+        }
+        Protocol::NtLink(_) => {
+            let checksum = b[1] & 0x20 != 0;
+            check(!checksum || b[6] == 0)?;
+            usize::from(u16::from_le_bytes([b[5], b[6]])) + if checksum { 10 } else { 8 }
+        }
+        _ => unreachable!(),
+    };
+    check((head..=4123).contains(&size))?;
+    Ok(Some(size))
 }
 #[cfg(test)]
 mod tests {
@@ -305,12 +376,87 @@ mod tests {
                 f.push(&[b]).unwrap();
                 assert!(f.take().unwrap().is_none())
             }
-            f.bytes.push(*wire.last().unwrap());
+            f.push(&wire[wire.len() - 1..]).unwrap();
             f.push(&wire).unwrap();
             for _ in 0..2 {
                 assert_eq!(f.take().unwrap().as_ref(), Some(&wire))
             }
             assert!(f.bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn freebuds_all_lengths_and_every_fragment_boundary() {
+        use plugbay_protocols::huawei_freebuds as h;
+        for length in 0..=u16::MAX {
+            let [high, low] = length.to_be_bytes();
+            let header = [0x5a, high, low, 0, 1, 8];
+            let size = frame_size(Model::HuaweiFreeBuds5i.protocol(), &header);
+            if (3..=4093).contains(&length) {
+                assert_eq!(size.unwrap(), Some(usize::from(length) + 5));
+            } else {
+                assert!(size.is_err());
+            }
+        }
+        let msg = h::frame(h::BATTERY, &[(1, &[83]), (2, &[0, 97, 255])]).unwrap();
+        for split in 0..msg.len() {
+            let mut reader = Frames::new(Model::HuaweiFreeBuds5i);
+            reader.push(&msg[..split]).unwrap();
+            assert!(reader.take().unwrap().is_none());
+            reader.push(&msg[split..]).unwrap();
+            reader.push(&msg).unwrap();
+            for _ in 0..2 {
+                assert_eq!(reader.take().unwrap().unwrap(), msg);
+            }
+            assert!(reader.take().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_header_and_overflow_do_not_poison_next_read() {
+        for (model, bad) in [
+            (Model::HuaweiFreeBuds5i, vec![0x5a, 0, 0, 0, 1, 8]),
+            (Model::SoundcoreLiberty5, vec![9, 255, 0, 0, 1, 0, 0, 9, 0]),
+            (Model::RedmiBuds5, vec![0xfe, 0xdc, 0xba, 0, 0, 0x10, 1]),
+            (Model::Galaxy2, vec![0xfd, 2, 0]),
+            (Model::CmfBuds2Pro, vec![0x55, 0x60, 1, 0, 0, 0, 1, 0]),
+            (
+                Model::CmfWatch2Pro,
+                vec![0xf5, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0],
+            ),
+        ] {
+            let mut reader = Frames::new(model);
+            reader.push(&bad).unwrap();
+            assert_eq!(
+                reader.take().unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert!(reader.take().unwrap().is_none());
+        }
+        let mut reader = Frames::new(Model::HuaweiFreeBuds5i);
+        reader.push(&[0; 16384]).unwrap();
+        assert!(reader.push(&[1]).is_err());
+        let wire = plugbay_protocols::huawei_freebuds::frame(0x0108, &[]).unwrap();
+        reader.push(&wire).unwrap();
+        assert_eq!(reader.take().unwrap().unwrap(), wire);
+    }
+
+    #[test]
+    fn full_or_short_watch_proof_preserves_next_frame_even_at_crc_split() {
+        let proof = w::frame(w::PROOF, &[42; 48], None).unwrap();
+        let next = w::frame(w::PAIR, &[1; 48], None).unwrap();
+        for len in [59, 63] {
+            for split in 0..=len {
+                let mut frames = Frames::new(Model::CmfWatch2Pro);
+                frames.push(&proof[..split]).unwrap();
+                let first = frames.take().unwrap();
+                frames.push(&proof[split..len]).unwrap();
+                frames.push(&next).unwrap();
+                let first = first.unwrap_or_else(|| frames.take().unwrap().unwrap());
+                assert_eq!(w::parse(&first, None).unwrap(), (w::PROOF, vec![42; 48]));
+                assert_eq!(frames.take().unwrap().unwrap(), next);
+                assert!(frames.take().unwrap().is_none());
+            }
         }
     }
 }

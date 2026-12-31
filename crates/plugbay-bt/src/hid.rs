@@ -5,9 +5,9 @@ use serde_json::Value;
 use std::{
     env,
     io::{ErrorKind, Read, Result},
+    os::{fd::OwnedFd, unix::net::UnixStream},
     path::PathBuf,
     process::{Command as Process, Stdio},
-    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -75,40 +75,63 @@ fn query(mut cmd: Process, id: Option<&DeviceId>) -> Result<Vec<Headset>> {
         let selector = id.0.strip_prefix("usb:").ok_or(ErrorKind::InvalidInput)?;
         cmd.args(["-d", selector]);
     }
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let (tx, rx) = mpsc::sync_channel(1);
-    // Drain stdout concurrently: waiting for exit with a full pipe can deadlock.
-    thread::spawn(move || {
-        let mut raw = Vec::new();
-        let result = stdout.take(1024 * 1024).read_to_end(&mut raw).map(|_| raw);
-        let _ = tx.send(result);
-    });
-    let start = std::time::Instant::now();
-    let timeout = Duration::from_secs(5);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ErrorKind::TimedOut.into());
-        }
-        thread::sleep(Duration::from_millis(15));
-    };
-    let raw = rx
-        .recv_timeout(timeout.saturating_sub(start.elapsed()))
-        .map_err(|_| ErrorKind::TimedOut)??;
-    let devices = parse(&raw)?;
-    if !status.success() && !devices.is_empty() && devices.iter().all(|d| d.level.is_none()) {
+    let (status, raw) = output(cmd, Duration::from_secs(5))?;
+    decode_output(status.success(), &raw)
+}
+
+fn decode_output(success: bool, raw: &[u8]) -> Result<Vec<Headset>> {
+    let devices = parse(raw)?;
+    if !success && devices.iter().all(|d| d.level.is_none()) {
         return Err(ErrorKind::NotConnected.into());
     }
     Ok(devices)
+}
+
+const MAX_OUTPUT: usize = 1024 * 1024;
+
+fn output(mut cmd: Process, timeout: Duration) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    // A descendant can inherit stdout after HeadsetControl exits. A nonblocking
+    // socket keeps both the read deadline and the child on the radio worker.
+    let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(writer))
+        .stderr(Stdio::null())
+        .spawn()?;
+    drop(cmd); // Close our copy of the writer before waiting for EOF.
+    let start = std::time::Instant::now();
+    let mut raw = Vec::new();
+    let mut chunk = [0; 8192];
+    let result = loop {
+        if start.elapsed() >= timeout {
+            break Err(ErrorKind::TimedOut.into());
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => match child.try_wait() {
+                Ok(Some(status)) => break Ok((status, raw)),
+                Ok(None) => (),
+                Err(error) => break Err(error),
+            },
+            Ok(n) => {
+                if n > MAX_OUTPUT - raw.len() {
+                    break Err(ErrorKind::InvalidData.into());
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                continue;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => (),
+            Err(error) => break Err(error),
+        }
+        thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(start.elapsed())));
+    };
+    if result.is_err() {
+        drop(reader);
+        let _ = child.kill(); // It may already have exited; always reap it.
+        child.wait()?;
+    }
+    result
 }
 
 pub fn scan() -> Result<Vec<(DeviceId, String)>> {
@@ -157,6 +180,33 @@ impl DeviceDriver for Battery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_is_bounded_and_child_is_reaped_on_failure() {
+        let mut sleeping = Process::new("/bin/sleep");
+        sleeping.arg("10");
+        assert_eq!(
+            output(sleeping, Duration::from_millis(40))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::TimedOut
+        );
+        let flood = Process::new("/usr/bin/yes");
+        assert_eq!(
+            output(flood, Duration::from_secs(5)).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        let mut valid = Process::new("/usr/bin/printf");
+        valid.arg("done");
+        assert_eq!(output(valid, Duration::from_secs(2)).unwrap().1, b"done");
+    }
+
+    #[test]
+    fn failed_empty_scan_is_not_success() {
+        let raw = br#"{"devices":[]}"#;
+        assert!(matches!(decode_output(false,raw), Err(e) if e.kind() == ErrorKind::NotConnected));
+        assert!(decode_output(true, raw).unwrap().is_empty());
+    }
+
     #[test]
     fn missing_battery_is_not_an_empty_battery() {
         let json=br#"{ "devices":[

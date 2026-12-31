@@ -100,10 +100,20 @@ impl DeviceDriver for FreeBuds {
         if !self.capabilities().supports(op) {
             return Err(unsupported());
         }
-        let (cmd, fields): (u16, &[u8]) = match op {
-            Command::Battery => (h::BATTERY, &[1, 2, 3]),
-            Command::ReadAnc | Command::Anc(_) => (h::ANC, &[1, 2]),
-            Command::ReadEq | Command::Eq(_) => (h::EQ, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        const TAGS: &[(u8, &[u8])] = &[
+            (1, &[]),
+            (2, &[]),
+            (3, &[]),
+            (4, &[]),
+            (5, &[]),
+            (6, &[]),
+            (7, &[]),
+            (8, &[]),
+        ];
+        let (cmd, fields) = match op {
+            Command::Battery => (h::BATTERY, &TAGS[..3]),
+            Command::ReadAnc | Command::Anc(_) => (h::ANC, &TAGS[..2]),
+            Command::ReadEq | Command::Eq(_) => (h::EQ, TAGS),
             _ => return Err(unsupported()),
         };
         // SET and GET use different TLV byte orders. Read back instead of trusting an ACK.
@@ -118,8 +128,7 @@ impl DeviceDriver for FreeBuds {
         } else if let Command::Eq(preset) = op {
             link.write(&h::frame(h::SET_EQ, &[(1, &[huawei_eq(self.0, preset)?])])?)?;
         }
-        let tags: Vec<_> = fields.iter().map(|&tag| (tag, &[][..])).collect();
-        link.write(&h::frame(cmd, &tags)?)?;
+        link.write(&h::frame(cmd, fields)?)?;
         for _ in 0..12 {
             let raw = link.read()?;
             let packet = h::parse(&raw)?;
@@ -133,6 +142,9 @@ impl DeviceDriver for FreeBuds {
                     if matches!(self.0, Model::HuaweiFreeBudsSe2 | Model::HuaweiFreeBudsSe3) {
                         b.left = b.left.filter(|n| *n != 0);
                         b.right = b.right.filter(|n| *n != 0);
+                        if b == BatteryInfo::default() {
+                            return Err(invalid());
+                        }
                     }
                     if self.0.single_cell() {
                         b = BatteryInfo {
@@ -156,7 +168,7 @@ impl DeviceDriver for FreeBuds {
                 }
             };
         }
-        Err(invalid())
+        Err(io::ErrorKind::TimedOut.into())
     }
 }
 
@@ -242,7 +254,7 @@ impl DeviceDriver for Buds {
                 )),
             };
         }
-        Err(invalid())
+        Err(io::ErrorKind::TimedOut.into())
     }
 }
 
@@ -269,7 +281,7 @@ fn request(
             return Ok(data);
         }
     }
-    Err(invalid())
+    Err(io::ErrorKind::TimedOut.into())
 }
 impl Watch {
     /// Explicit, user-initiated pairing. No authentication data is published to the store.
@@ -345,6 +357,78 @@ mod tests {
             self.replies.pop_front().ok_or_else(invalid)
         }
     }
+    #[test]
+    fn docked_se_cells_need_an_actual_remaining_reading() {
+        for model in [Model::HuaweiFreeBudsSe2, Model::HuaweiFreeBudsSe3] {
+            let mut driver = FreeBuds(model);
+            let mut peer = Script::default();
+            peer.replies.extend([
+                h::frame(h::BATTERY, &[(2, &[0, 0, 255])]).unwrap(),
+                h::frame(h::BATTERY, &[(1, &[0]), (2, &[0, 0, 255])]).unwrap(),
+                h::frame(h::BATTERY, &[(2, &[255, 0, 87])]).unwrap(),
+            ]);
+            assert_eq!(
+                driver
+                    .execute(&mut peer, Command::Battery)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(
+                matches!(driver.execute(&mut peer,Command::Battery),Ok(Report::Battery(b)) if b.device == Some(0) && b.left.is_none())
+            );
+            assert!(
+                matches!(driver.execute(&mut peer,Command::Battery),Ok(Report::Battery(b)) if b.case == Some(87))
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_packets_exhaust_the_request_not_the_decoder() {
+        let mut peer = Script {
+            replies: vec![h::frame(h::PUSH, &[]).unwrap(); 12].into(),
+            ..Script::default()
+        };
+        let mut driver = FreeBuds(Model::HuaweiFreeBuds5i);
+        assert_eq!(
+            driver
+                .execute(&mut peer, Command::Battery)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        peer.replies.extend([
+            h::frame(h::PUSH, &[]).unwrap(),
+            h::frame(h::BATTERY, &[(1, &[45])]).unwrap(),
+        ]);
+        assert!(
+            matches!(driver.execute(&mut peer,Command::Battery),Ok(Report::Battery(b)) if b.device == Some(45))
+        );
+        peer.replies.push_back(vec![0x5a, 0, 1]);
+        assert_eq!(
+            driver
+                .execute(&mut peer, Command::Battery)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        peer.replies = vec![vec![0x55, 0, 3]; 12].into();
+        assert_eq!(
+            Buds::default()
+                .execute(&mut peer, Command::Battery)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        peer.replies = vec![w::frame(w::PAIR, &[], None).unwrap(); 8].into();
+        assert_eq!(
+            request(&mut peer, None, w::PAIR, &[], w::PROOF)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
     #[test]
     fn different_tuning_tables_and_stale_response() {
         let mut peer = Script::default();

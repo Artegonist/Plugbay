@@ -11,7 +11,10 @@ use objc2_io_bluetooth::{
 };
 use std::{
     ffi::c_void,
-    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
     time::Instant,
 };
 pub const PLATFORM: &str = "macOS · IOBluetooth";
@@ -156,12 +159,31 @@ pub(super) fn scan() -> Result<Found> {
     })
 }
 
+struct Callback {
+    tx: SyncSender<Vec<u8>>,
+    lost: AtomicBool,
+}
+impl Callback {
+    fn push(&self, bytes: &[u8]) {
+        if !self.lost.load(Ordering::Acquire) && self.tx.try_send(bytes.to_vec()).is_err() {
+            self.lost.store(true, Ordering::Release);
+        }
+    }
+    fn check(&self) -> Result<()> {
+        // A missing fragment invalidates the entire stream, even if later bytes look valid.
+        if self.lost.load(Ordering::Acquire) {
+            return Err(ErrorKind::ConnectionReset.into());
+        }
+        Ok(())
+    }
+}
+
 define_class!(
     // SAFETY: NSObject has no additional subclassing requirements. No references to the
     // callback buffer escape; the channel and delegate are retained together by Serial.
     #[unsafe(super=NSObject)]
     #[name="PlugbaySerialDelegate"]
-    #[ivars=SyncSender<Vec<u8>>]
+    #[ivars=Callback]
     struct Delegate;
     unsafe impl NSObjectProtocol for Delegate {}
     impl Delegate {
@@ -171,14 +193,16 @@ define_class!(
             if !ptr.is_null() && (1..=16384).contains(&len){
                 // SAFETY: IOBluetooth keeps this buffer valid for the duration of the callback.
                 let bytes=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>(),len)};
-                let _=self.ivars().try_send(bytes.to_vec());
+                self.ivars().push(bytes);
+            } else if len != 0 {
+                self.ivars().lost.store(true, Ordering::Release);
             }
         }
     }
 );
 struct Serial {
     channel: Retained<Channel>,
-    _delegate: Retained<Delegate>,
+    delegate: Retained<Delegate>,
     rx: Receiver<Vec<u8>>,
     frames: Frames,
 }
@@ -186,7 +210,10 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
     autoreleasepool(|_| {
         powered_adapter()?;
         let (tx, rx) = sync_channel(64);
-        let delegate = Delegate::alloc().set_ivars(tx);
+        let delegate = Delegate::alloc().set_ivars(Callback {
+            tx,
+            lost: AtomicBool::new(false),
+        });
         // SAFETY: init is called once, temporary pointers reference live values for each synchronous
         // call. The framework retains the channel and we own its delegate until closeChannel.
         unsafe {
@@ -209,7 +236,7 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
                 channel: channel.ok_or_else(|| {
                     io::Error::new(ErrorKind::NotConnected, "IOBluetooth: RFCOMM не открыт")
                 })?,
-                _delegate: delegate,
+                delegate,
                 rx,
                 frames: Frames::new(m),
             }) as Box<dyn Transport>)
@@ -218,6 +245,7 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
 }
 impl Transport for Serial {
     fn write(&mut self, frame: &[u8]) -> Result<()> {
+        self.delegate.ivars().check()?;
         let mut data = frame.to_vec();
         let len =
             u16::try_from(data.len()).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
@@ -228,6 +256,7 @@ impl Transport for Serial {
     fn read(&mut self) -> Result<Vec<u8>> {
         let start = Instant::now();
         loop {
+            self.delegate.ivars().check()?;
             if let Some(msg) = self.frames.take()? {
                 return Ok(msg);
             }
@@ -235,7 +264,7 @@ impl Transport for Serial {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             if let Ok(chunk) = self.rx.try_recv() {
-                self.frames.bytes.extend(chunk);
+                self.frames.push(&chunk)?;
                 continue;
             }
             // SAFETY: the retained channel is confined to this worker.
@@ -263,6 +292,25 @@ impl Drop for Serial {
 mod tests {
     use super::*;
     use crate::TransportError;
+
+    #[test]
+    fn lost_callback_fragment_permanently_invalidates_stream() {
+        let (tx, rx) = sync_channel(1);
+        let callback = Callback {
+            tx,
+            lost: AtomicBool::new(false),
+        };
+        callback.push(&[1]);
+        callback.check().unwrap();
+        callback.push(&[2]);
+        assert_eq!(rx.recv().unwrap(), [1]);
+        callback.push(&[3]);
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            TransportError::from(callback.check().unwrap_err()),
+            TransportError::Disconnected(_)
+        ));
+    }
 
     #[test]
     fn io_bluetooth_keeps_operation_and_status_and_distinguishes_refusal() {

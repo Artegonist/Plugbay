@@ -70,6 +70,53 @@ fn wait<T>(seconds: u64, work: impl Future<Output = Result<T>>) -> Result<T> {
                 .map_err(|error| io::Error::new(ErrorKind::TimedOut, error))?
         })
 }
+// The cleanup has a separate deadline: dropping the future for a timed out
+// start_scan does not stop discovery in the OS.
+async fn scan_window(
+    start: impl Future<Output = Result<()>>,
+    stop: impl Future<Output = Result<()>>,
+    limit: Duration,
+) -> Result<()> {
+    let result = tokio::time::timeout(limit, async {
+        start.await?;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        Ok(())
+    })
+    .await;
+    if let Ok(Err(error)) = result {
+        return Err(error);
+    }
+    let stopped = tokio::time::timeout(Duration::from_secs(3), stop).await;
+    result.map_err(|e| io::Error::new(ErrorKind::TimedOut, e))??;
+    stopped.map_err(|e| io::Error::new(ErrorKind::TimedOut, e))?
+}
+
+fn append_shell(shell: &mut Vec<u8>, fragment: &[u8]) -> Result<()> {
+    check(fragment.len() <= 256usize.saturating_sub(shell.len()))?;
+    shell.extend_from_slice(fragment);
+    Ok(())
+}
+
+// Linux RFCOMM is a byte stream. Exercise the same reader with synthetic input on macOS.
+#[cfg(any(target_os = "linux", test))]
+async fn read_serial(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    frames: &mut Frames,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0; 4096];
+    loop {
+        if let Some(data) = frames.take()? {
+            return Ok(data);
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        frames.push(&chunk[..n])?;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Radio {
     // CoreBluetooth peripherals hold only a weak reference to their manager.
@@ -91,7 +138,7 @@ impl RadioAdapter for Radio {
     }
     fn scan(&mut self) -> Scan {
         let classic = classic::scan();
-        let ble = wait(12, async {
+        let ble = wait(4, async {
             if self.adapter.is_none() {
                 self.adapter = Manager::new()
                     .await
@@ -102,28 +149,39 @@ impl RadioAdapter for Radio {
                     .into_iter()
                     .next();
             }
-            let adapter = self.powered_adapter().await?;
-            adapter
-                .start_scan(ScanFilter::default())
-                .await
-                .map_err(ble_error)?;
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            adapter.stop_scan().await.map_err(ble_error)?;
-            let mut found = HashMap::new();
-            for peer in adapter.peripherals().await.map_err(ble_error)? {
-                if let Some(props) = peer.properties().await.map_err(ble_error)?
-                    && let Some(kind) = props.local_name.as_deref().and_then(model)
-                    && kind.is_ble()
-                {
-                    found.insert(DeviceId(peer.id().to_string()), (kind, peer));
+            self.powered_adapter().await.cloned()
+        })
+        .and_then(|adapter| {
+            wait(
+                11,
+                scan_window(
+                    async {
+                        adapter
+                            .start_scan(ScanFilter::default())
+                            .await
+                            .map_err(ble_error)
+                    },
+                    async { adapter.stop_scan().await.map_err(ble_error) },
+                    Duration::from_secs(7),
+                ),
+            )?;
+            wait(4, async {
+                let mut found = HashMap::new();
+                for peer in adapter.peripherals().await.map_err(ble_error)? {
+                    if let Some(props) = peer.properties().await.map_err(ble_error)?
+                        && let Some(kind) = props.local_name.as_deref().and_then(model)
+                        && kind.is_ble()
+                    {
+                        found.insert(DeviceId(peer.id().to_string()), (kind, peer));
+                    }
                 }
-            }
-            self.peripherals = found;
-            Ok(self
-                .peripherals
-                .iter()
-                .map(|(id, (kind, _))| (id.clone(), *kind))
-                .collect())
+                self.peripherals = found;
+                Ok(self
+                    .peripherals
+                    .iter()
+                    .map(|(id, (kind, _))| (id.clone(), *kind))
+                    .collect())
+            })
         });
         Scan { classic, ble }
     }
@@ -234,8 +292,7 @@ impl Transport for Ble {
                     .await
                     .ok_or(io::ErrorKind::UnexpectedEof)?;
                 if self.reading_shell && v.uuid == Uuid::from_u128(w::SHELL_RX) {
-                    shell.extend(v.value);
-                    check(shell.len() <= 256)?;
+                    append_shell(&mut shell, &v.value)?;
                     if shell.trim_ascii_end().ends_with(b"ERROR") {
                         return Err(io::Error::new(
                             ErrorKind::ConnectionRefused,
@@ -267,6 +324,45 @@ impl Drop for Ble {
 mod tests {
     use super::*;
     use crate::TransportError;
+
+    #[tokio::test]
+    async fn discovery_timeout_stops_scan_exactly_once() {
+        let mut stops = 0;
+        let result = scan_window(
+            async { Ok(()) },
+            async {
+                stops += 1;
+                Ok(())
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(stops, 1);
+    }
+
+    #[test]
+    fn oversized_shell_fragment_does_not_get_copied() {
+        let mut output = vec![1; 255];
+        append_shell(&mut output, &[2]).unwrap();
+        assert!(append_shell(&mut output, &[3; 4096]).is_err());
+        assert_eq!(output.len(), 256);
+    }
+
+    #[tokio::test]
+    async fn serial_eof_inside_frame_is_a_disconnect_after_complete_frames() {
+        use plugbay_protocols::huawei_freebuds as h;
+        let frame = h::frame(h::BATTERY, &[(1, &[20])]).unwrap();
+        let raw = [&frame[..], &frame[..7]].concat();
+        let mut input = raw.as_slice();
+        let mut frames = Frames::new(Model::HuaweiFreeBuds5i);
+        assert_eq!(read_serial(&mut input, &mut frames).await.unwrap(), frame);
+        let error = read_serial(&mut input, &mut frames).await.unwrap_err();
+        assert!(matches!(
+            TransportError::from(error),
+            TransportError::Disconnected(_)
+        ));
+    }
 
     #[test]
     fn ble_preserves_native_error_and_distinguishes_missing_service_from_missing_device() {

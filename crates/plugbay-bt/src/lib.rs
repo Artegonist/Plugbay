@@ -20,7 +20,11 @@ pub use radio::PLATFORM;
 use std::{
     collections::HashMap,
     io,
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        Arc, Condvar, Mutex, Weak,
+        mpsc::{self, SyncSender},
+    },
+    time::{Duration, Instant},
 };
 
 pub type Result<T> = std::result::Result<T, TransportError>;
@@ -45,29 +49,81 @@ impl Link {
         }
     }
 }
+/// A request may consume several notifications. The deadline is shared across
+/// all reads and writes; an in-flight OS call retains its own shorter timeout.
+struct Exchange<'a> {
+    link: &'a mut dyn Transport,
+    deadline: Instant,
+    attempt: Option<&'a Cancellation>,
+}
+impl<'a> Exchange<'a> {
+    fn new(link: &'a mut dyn Transport, attempt: Option<&'a Cancellation>, seconds: u64) -> Self {
+        Self {
+            link,
+            attempt,
+            deadline: Instant::now() + Duration::from_secs(seconds),
+        }
+    }
+    fn check(&self) -> io::Result<()> {
+        Cancellation::check(self.attempt)?;
+        if Instant::now() >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
+impl Transport for Exchange<'_> {
+    fn write(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.check()?;
+        self.link.write(frame)?;
+        self.check()
+    }
+    fn read(&mut self) -> io::Result<Vec<u8>> {
+        self.check()?;
+        let reply = self.link.read()?;
+        self.check()?;
+        Ok(reply)
+    }
+    fn settle(&mut self, delay: Duration) {
+        self.link.settle(delay);
+    }
+}
+
 struct Session {
     link: Link,
     driver: Box<dyn DeviceDriver>,
     usb: bool,
 }
 impl Session {
-    fn new(model: Model, mut link: Link, mut step: impl FnMut(&str)) -> Result<Self> {
+    fn new(
+        model: Model,
+        mut link: Link,
+        mut step: impl FnMut(&str),
+        attempt: Option<&Cancellation>,
+    ) -> Result<Self> {
+        // Pairing can require a physical confirmation lasting up to a minute.
+        let budget = if model.protocol() == Protocol::Watch {
+            90
+        } else {
+            20
+        };
+        let mut exchange = Exchange::new(link.transport(), attempt, budget);
         let driver: Box<dyn DeviceDriver> = match model.protocol() {
             Protocol::Huawei(_) => Box::new(FreeBuds(model)),
             Protocol::MdrV1 => {
                 step("Чтение версии Sony MDR v1");
-                Box::new(plugbay_protocols::sony::Xm5::open_v1(link.transport())?)
+                Box::new(plugbay_protocols::sony::Xm5::open_v1(&mut exchange)?)
             }
             Protocol::MdrV2 => {
                 step("Чтение функций Sony MDR v2");
                 Box::new(plugbay_protocols::sony::Xm5::open_for(
-                    link.transport(),
+                    &mut exchange,
                     model,
                 )?)
             }
             Protocol::NtLink(_) => {
                 let mut buds = Buds::new(model);
-                buds.activate(link.transport())?;
+                buds.activate(&mut exchange)?;
                 Box::new(buds)
             }
             Protocol::GalaxyStandard | Protocol::GalaxyNew => {
@@ -77,21 +133,18 @@ impl Session {
             Protocol::HeyMelody | Protocol::Rcsp | Protocol::EarFun => {
                 Box::new(plugbay_protocols::earbuds::Earbuds::new(model)?)
             }
-            Protocol::Bose => Box::new(plugbay_protocols::bose::Bmap::open(
-                model,
-                link.transport(),
-            )?),
+            Protocol::Bose => Box::new(plugbay_protocols::bose::Bmap::open(model, &mut exchange)?),
             Protocol::Jbl | Protocol::Tozo => Box::new(plugbay_protocols::gatt::Headphones::open(
                 model,
-                link.transport(),
+                &mut exchange,
             )?),
             #[cfg(feature = "native")]
             Protocol::UsbHid => Box::new(hid::Battery),
             Protocol::Watch => {
                 step("Сопряжение: подтвердите запрос на часах");
-                let mut watch = Watch::pair(link.transport(), rand::random())?;
+                let mut watch = Watch::pair(&mut exchange, rand::random())?;
                 step("Синхронизация времени");
-                watch.execute(link.transport(), clock())?;
+                watch.execute(&mut exchange, clock())?;
                 Box::new(watch)
             }
             _ => return Err(io::ErrorKind::Unsupported.into()),
@@ -102,11 +155,12 @@ impl Session {
             usb: model == Model::UsbHeadset,
         })
     }
-    fn request(&mut self, op: Command) -> Result<Report> {
+    fn request(&mut self, op: Command, attempt: Option<&Cancellation>) -> Result<Report> {
         if !self.driver.capabilities().supports(op) {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        self.driver.execute(self.link.transport(), op).map_err(|e| {
+        let mut exchange = Exchange::new(self.link.transport(), attempt, 15);
+        self.driver.execute(&mut exchange, op).map_err(|e| {
             if self.usb {
                 TransportError::Usb(e)
             } else {
@@ -129,11 +183,25 @@ pub enum Action {
     Refresh,
 }
 
+struct Retry {
+    failures: u8,
+    until: Instant,
+}
+impl Retry {
+    fn delay(failures: u8, jitter: u8) -> Duration {
+        // Cap the wait on the single radio worker at one second, including jitter.
+        let base = 100_u64 << failures.saturating_sub(1).min(3);
+        Duration::from_millis(base + base * u64::from(jitter) / (4 * 255))
+    }
+}
+
 pub struct DeviceManager {
     pub snapshot: Snapshot,
     scan_warning: Option<(&'static str, TransportError)>,
     sessions: HashMap<DeviceId, Session>,
+    retries: HashMap<DeviceId, Retry>,
     demo: bool,
+    cancellation: Option<Arc<Cancellation>>,
     radio: Option<Box<dyn adapter::RadioAdapter>>,
 }
 impl DeviceManager {
@@ -149,7 +217,9 @@ impl DeviceManager {
             snapshot: Snapshot::default(),
             scan_warning: None,
             sessions: HashMap::new(),
+            retries: HashMap::new(),
             demo,
+            cancellation: None,
             radio: None,
         }
     }
@@ -198,16 +268,59 @@ impl DeviceManager {
             .find(|d| d.id == *id)
             .ok_or(io::ErrorKind::NotFound.into())
     }
+    fn record_failure(&mut self, id: &DeviceId, error: &TransportError) {
+        if self.demo
+            || !matches!(
+                error,
+                TransportError::Disconnected(_)
+                    | TransportError::Timeout(_)
+                    | TransportError::AdapterOff(_)
+                    | TransportError::AdapterUnavailable(_)
+            )
+        {
+            return;
+        }
+        let failures = self
+            .retries
+            .get(id)
+            .map_or(1, |retry| retry.failures.saturating_add(1));
+        self.retries.insert(
+            id.clone(),
+            Retry {
+                failures,
+                until: Instant::now() + Retry::delay(failures, rand::random()),
+            },
+        );
+    }
     fn connect(&mut self, id: &DeviceId, publish: &impl Fn(&Snapshot)) -> Result<()> {
         if self.sessions.contains_key(id) {
             return Ok(());
         }
+        Cancellation::check(self.cancellation.as_deref())?;
         let d = self.device(id)?;
         let previous = d.connection;
         d.connection = Connection::Connecting;
-        let result = self.establish(id, publish);
-        if result.is_err() {
+        if let Some(retry) = self.retries.get(id)
+            && retry.until > Instant::now()
+        {
+            publish(&self.snapshot);
+            let delay = retry.until.saturating_duration_since(Instant::now());
+            if let Some(attempt) = &self.cancellation {
+                attempt.wait(delay);
+            } else {
+                std::thread::sleep(delay);
+            }
+        }
+        let result = Cancellation::check(self.cancellation.as_deref())
+            .map_err(TransportError::from)
+            .and_then(|_| self.establish(id, publish));
+        if let Err(error) = &result {
             self.device(id)?.connection = previous;
+            if Cancellation::check(self.cancellation.as_deref()).is_ok() {
+                self.record_failure(id, error);
+            }
+        } else {
+            self.retries.remove(id);
         }
         result
     }
@@ -259,10 +372,15 @@ impl DeviceManager {
                     .open(id, model)?,
             )
         };
-        let mut session = Session::new(model, link, &mut step)?;
+        let attempt = self.cancellation.clone();
+        let check_attempt = || Cancellation::check(attempt.as_deref());
+        check_attempt()?;
+        let mut session = Session::new(model, link, &mut step, attempt.as_deref())?;
+        check_attempt()?;
         let caps = session.driver.capabilities();
         step("Запрос уровня заряда");
-        let Report::Battery(battery) = session.request(Command::Battery)? else {
+        let Report::Battery(battery) = session.request(Command::Battery, attempt.as_deref())?
+        else {
             return Err(io::ErrorKind::InvalidData.into());
         };
         let mut anc = None;
@@ -275,8 +393,9 @@ impl DeviceManager {
             if !enabled {
                 continue;
             }
+            check_attempt()?;
             step(name);
-            match session.request(op) {
+            match session.request(op, attempt.as_deref()) {
                 Ok(Report::Anc(mode)) => anc = Some(mode),
                 Ok(Report::Tuned(tuning)) => {
                     anc = Some(tuning.mode());
@@ -289,6 +408,7 @@ impl DeviceManager {
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             }
         }
+        check_attempt()?;
         let d = self.device(id)?;
         d.capabilities = caps;
         d.battery = battery.clone();
@@ -335,9 +455,11 @@ impl DeviceManager {
         {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let report = match self.session(&id)?.request(op) {
+        let cancellation = self.cancellation.clone();
+        let report = match self.session(&id)?.request(op, cancellation.as_deref()) {
             Err(e) if e.link_lost() || matches!(e, TransportError::Timeout(_)) => {
                 self.disconnect(&id)?;
+                self.record_failure(&id, &e);
                 return Err(e);
             }
             r => r?,
@@ -410,6 +532,39 @@ impl DeviceManager {
     fn merge_scan(&mut self, scan: adapter::Scan) -> Result<()> {
         self.scan_warning = None;
         self.snapshot.error = None;
+        // Absence from a scan isn't a disconnect. Only explicit adapter loss or
+        // a different model at the same address invalidates an active driver.
+        let offline = |result: &io::Result<adapter::Found>| matches!(result, Err(e) if matches!(e.kind(), io::ErrorKind::NetworkDown | io::ErrorKind::AddrNotAvailable));
+        let classic_off = offline(&scan.classic);
+        let ble_off = offline(&scan.ble);
+        let changed: HashMap<_, _> = scan
+            .classic
+            .iter()
+            .chain(&scan.ble)
+            .flatten()
+            .map(|(id, model)| (id, *model))
+            .collect();
+        let stale: Vec<_> = self
+            .snapshot
+            .devices
+            .iter()
+            .filter(|device| {
+                self.sessions.contains_key(&device.id)
+                    && device.model != Model::UsbHeadset
+                    && ((if device.model.is_ble() {
+                        ble_off
+                    } else {
+                        classic_off
+                    }) || changed
+                        .get(&device.id)
+                        .is_some_and(|&model| model != device.model))
+            })
+            .map(|device| device.id.clone())
+            .collect();
+        for id in stale {
+            self.disconnect(&id)?;
+            self.retries.remove(&id);
+        }
         let (found, warning) = match (scan.classic, scan.ble) {
             (Ok(mut classic), Ok(ble)) => {
                 classic.extend(ble);
@@ -449,7 +604,8 @@ impl DeviceManager {
     }
 
     fn apply_with_progress(&mut self, action: Action, publish: impl Fn(&Snapshot)) -> Result<()> {
-        self.snapshot.error = None;
+        let previous_error = self.snapshot.error.take();
+        let polling = matches!(action, Action::Refresh);
         let connecting = match &action {
             Action::Connect(id) => Some(id.clone()),
             _ => None,
@@ -467,8 +623,14 @@ impl DeviceManager {
                     label: format!("Не удалось подключиться: {label}"),
                 });
             } else {
-                self.snapshot.error = Some(label.clone());
-                self.snapshot.log(Event::System { label });
+                // Keep the latest error visible and complete every command, but
+                // avoid evicting useful events on every identical polling failure.
+                if !polling || previous_error.as_ref() != Some(&label) {
+                    self.snapshot.log(Event::System {
+                        label: label.clone(),
+                    });
+                }
+                self.snapshot.error = Some(label);
             }
         }
         publish(&self.snapshot);
@@ -510,7 +672,11 @@ impl DeviceManager {
                     self.snapshot.scanning = true;
                     publish(&self.snapshot);
                     let scan = radio.scan();
-                    let usb = radio.usb();
+                    let usb = if Cancellation::check(self.cancellation.as_deref()).is_ok() {
+                        radio.usb()
+                    } else {
+                        Ok(Vec::new())
+                    };
                     self.snapshot.scanning = false;
                     let bluetooth = self.merge_scan(scan);
                     match usb {
@@ -537,6 +703,8 @@ impl DeviceManager {
                         }
                     }
                 }
+                self.retries
+                    .retain(|id, _| self.snapshot.devices.iter().any(|d| &d.id == id));
                 self.snapshot.log(Event::System {
                     label: format!(
                         "Поиск завершён · устройств: {}",
@@ -548,6 +716,7 @@ impl DeviceManager {
             Action::Refresh => {
                 let mut error = None;
                 for id in self.sessions.keys().cloned().collect::<Vec<_>>() {
+                    Cancellation::check(self.cancellation.as_deref())?;
                     if let Err(e) = self.request(id.clone(), Command::Battery) {
                         error = Some(e);
                         continue;
@@ -578,12 +747,52 @@ impl DeviceManager {
 
 /// A closed channel means the worker exited; the inner result is the command outcome.
 pub type Completion = tokio::sync::oneshot::Receiver<Result<()>>;
-type Work = (Action, tokio::sync::oneshot::Sender<Result<()>>);
+#[derive(Default)]
+struct Cancellation {
+    cancelled: Mutex<bool>,
+    wake: Condvar,
+}
+impl Cancellation {
+    fn cancel(&self) {
+        *self.cancelled.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+    fn wait(&self, delay: Duration) {
+        let _wait = self
+            .wake
+            .wait_timeout_while(self.cancelled.lock().unwrap(), delay, |c| !*c)
+            .unwrap();
+    }
+    fn check(attempt: Option<&Self>) -> io::Result<()> {
+        if attempt.is_some_and(|a| *a.cancelled.lock().unwrap()) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+}
+struct Work {
+    action: Action,
+    done: tokio::sync::oneshot::Sender<Result<()>>,
+    attempt: Option<Arc<Cancellation>>,
+}
+struct Queue {
+    sender: SyncSender<Work>,
+    closing: Arc<Cancellation>,
+    attempts: HashMap<DeviceId, Weak<Cancellation>>,
+}
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.closing.cancel();
+        for attempt in self.attempts.values().filter_map(Weak::upgrade) {
+            attempt.cancel();
+        }
+    }
+}
 
 /// The UI never owns a platform handle or blocks waiting for the radio.
 pub struct Controller {
     pub store: Store,
-    sender: SyncSender<Work>,
+    queue: Mutex<Queue>,
 }
 impl Controller {
     pub fn spawn(demo: bool) -> Self {
@@ -602,6 +811,12 @@ impl Controller {
         let store = Store::new(Snapshot::default());
         let output = store.clone();
         let (sender, rx) = mpsc::sync_channel::<Work>(16);
+        let closing = Arc::new(Cancellation::default());
+        let queue = Mutex::new(Queue {
+            sender,
+            closing: closing.clone(),
+            attempts: HashMap::new(),
+        });
         std::thread::spawn(move || {
             let work = || -> Result<()> {
                 let runtime = runtime_needed
@@ -610,15 +825,29 @@ impl Controller {
                 let _guard = runtime.as_ref().map(|rt| rt.enter());
                 let mut manager = factory()?;
                 let publish = |snapshot: &Snapshot| {
+                    // Clone and release the old snapshot outside the watch write lock.
+                    let mut next = snapshot.clone();
                     output.update(|s| {
-                        *s = snapshot.clone();
+                        std::mem::swap(s, &mut next);
                         true
                     });
                 };
                 publish(&manager.snapshot);
-                for (action, done) in rx {
+                for Work {
+                    action,
+                    done,
+                    attempt,
+                } in rx
+                {
+                    if Cancellation::check(Some(&closing)).is_err() {
+                        break;
+                    }
+                    // Connect has its own supersession signal. Other commands share
+                    // the controller lifetime, including multi-device Refresh.
+                    manager.cancellation = Some(attempt.unwrap_or_else(|| closing.clone()));
                     // The last publication includes the action's diagnostic, if any.
                     let result = manager.apply_with_progress(action, publish);
+                    manager.cancellation = None;
                     let _ = done.send(result);
                 }
                 Ok(())
@@ -634,18 +863,39 @@ impl Controller {
                 });
             }
         });
-        Self { store, sender }
+        Self { store, queue }
     }
     /// Resolves only after the final snapshot (including failures) was published.
     pub fn send(&self, action: Action) -> io::Result<Completion> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.sender
-            .try_send((action, tx))
-            .map(|()| rx)
-            .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
-                mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
+        let mut queue = self.queue.lock().unwrap();
+        let (target, attempt) = match &action {
+            Action::Connect(id) => (Some(id.clone()), Some(Arc::new(Cancellation::default()))),
+            Action::Disconnect(id) => (Some(id.clone()), None),
+            _ => (None, None),
+        };
+        queue
+            .sender
+            .try_send(Work {
+                action,
+                done: tx,
+                attempt: attempt.clone(),
             })
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => io::Error::from(io::ErrorKind::WouldBlock),
+                mpsc::TrySendError::Disconnected(_) => io::Error::from(io::ErrorKind::BrokenPipe),
+            })?;
+        // Only an accepted operation can supersede an earlier connection attempt.
+        if let Some(id) = target {
+            queue.attempts.retain(|_, weak| weak.strong_count() != 0);
+            if let Some(previous) = queue.attempts.remove(&id).and_then(|weak| weak.upgrade()) {
+                previous.cancel();
+            }
+            if let Some(current) = attempt {
+                queue.attempts.insert(id, Arc::downgrade(&current));
+            }
+        }
+        Ok(rx)
     }
 }
 
@@ -653,6 +903,82 @@ impl Controller {
 mod tests {
     use super::*;
     use plugbay_core::{Equalizer, NoiseControlMode as Mode};
+
+    #[test]
+    fn repeated_poll_failures_keep_one_safe_event_and_stable_code() {
+        struct Broken;
+        impl Transport for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn read(&mut self) -> io::Result<Vec<u8>> {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "raw peer detail",
+                ))
+            }
+        }
+        let mut hub = DeviceManager::empty(false);
+        let id = DeviceId("test".into());
+        hub.register(id.clone(), Model::HuaweiFreeBuds5i);
+        let session = Session::new(
+            Model::HuaweiFreeBuds5i,
+            Link::Native(Box::new(Broken)),
+            |_| {},
+            None,
+        )
+        .unwrap();
+        hub.sessions.insert(id, session);
+        for _ in 0..5 {
+            let e = hub.apply(Action::Refresh).unwrap_err();
+            assert_eq!(e.code(), "bt.protocol");
+            assert_eq!(hub.snapshot.error.as_ref(), Some(&e.message()));
+            assert!(!format!("{:?}", hub.snapshot).contains("raw peer detail"));
+        }
+        assert_eq!(hub.snapshot.activity.len(), 1);
+        hub.sessions.clear();
+        hub.apply(Action::Refresh).unwrap();
+        assert!(hub.snapshot.error.is_none());
+        assert_eq!(
+            TransportError::Usb(io::ErrorKind::TimedOut.into()).code(),
+            "usb.timeout"
+        );
+    }
+
+    #[test]
+    fn retry_delay_is_bounded_jittered_and_cancelled_before_open() {
+        for (n, base) in [(1, 100), (2, 200), (3, 400), (4, 800), (255, 800)] {
+            assert_eq!(Retry::delay(n, 0), Duration::from_millis(base));
+            assert_eq!(Retry::delay(n, 255), Duration::from_millis(base + base / 4));
+        }
+        let mut manager = DeviceManager::empty(false);
+        let id = DeviceId("synthetic".into());
+        manager.register(id.clone(), Model::HuaweiFreeBuds5i);
+        let timeout = TransportError::from(io::ErrorKind::TimedOut);
+        manager.record_failure(&id, &timeout);
+        manager.record_failure(&id, &timeout);
+        assert_eq!(manager.retries[&id].failures, 2);
+        let attempt = Arc::new(Cancellation::default());
+        manager.cancellation = Some(attempt.clone());
+        let result = manager.connect(&id, &|snap| {
+            assert_eq!(snap.devices[0].connection, Connection::Connecting);
+            attempt.cancel();
+        });
+        assert!(matches!(result, Err(TransportError::Disconnected(_))));
+        assert_eq!(manager.retries[&id].failures, 2);
+        assert_eq!(manager.snapshot.devices[0].connection, Connection::Nearby);
+    }
+
+    #[test]
+    fn expired_exchange_does_not_begin_another_read_or_write() {
+        let mut transport = MockTransport::new(Model::HuaweiFreeBuds5i, [40, 50, 60]);
+        let mut exchange = Exchange::new(&mut transport, None, 0);
+        assert_eq!(exchange.read().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            exchange.write(&[]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
 
     #[test]
     fn native_manager_starts_without_virtual_devices() {
@@ -696,6 +1022,54 @@ mod tests {
             .unwrap();
         assert!(manager.scan_warning().is_none());
         assert!(manager.snapshot.error.is_none());
+    }
+
+    #[test]
+    fn powered_off_transport_and_changed_model_invalidate_only_stale_sessions() {
+        let mut hub = DeviceManager::empty(false);
+        let buds = DeviceId("headset".into());
+        let watch = DeviceId("watch".into());
+        for (id, model) in [
+            (&buds, Model::HuaweiFreeBuds5i),
+            (&watch, Model::CmfWatch2Pro),
+        ] {
+            hub.register(id.clone(), model);
+            hub.demo = true;
+            hub.connect(id, &|_| {}).unwrap();
+            hub.demo = false;
+        }
+        let transient = adapter::Scan {
+            classic: Err(io::ErrorKind::TimedOut.into()),
+            ble: Ok(vec![]),
+        };
+        hub.merge_scan(transient).unwrap();
+        assert_eq!(hub.sessions.len(), 2);
+        hub.merge_scan(adapter::Scan {
+            classic: Ok(vec![(buds.clone(), Model::SonyXm5)]),
+            ble: Ok(vec![]),
+        })
+        .unwrap();
+        assert!(hub.sessions.contains_key(&watch));
+        assert!(!hub.sessions.contains_key(&buds));
+        assert_eq!(hub.device(&buds).unwrap().model, Model::SonyXm5);
+        assert!(hub.device(&buds).unwrap().last_sync.is_none());
+        assert!(
+            hub.merge_scan(adapter::Scan {
+                classic: Err(io::ErrorKind::NetworkDown.into()),
+                ble: Err(io::ErrorKind::NetworkDown.into())
+            })
+            .is_err()
+        );
+        assert!(!hub.snapshot.bluetooth);
+        assert!(hub.sessions.is_empty());
+        assert_eq!(
+            hub.device(&watch).unwrap().connection,
+            Connection::Disconnected
+        );
+        assert!(matches!(
+            hub.request(watch, Command::Battery),
+            Err(TransportError::Disconnected(_))
+        ));
     }
 
     #[test]

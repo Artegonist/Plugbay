@@ -3,7 +3,7 @@ use bluer::{
     Session,
     rfcomm::{Profile, ProfileHandle, Role, SocketAddr, Stream},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 pub const PLATFORM: &str = "Linux · BlueZ";
 
 fn dbus_kind(name: &str) -> ErrorKind {
@@ -148,16 +148,7 @@ impl Transport for Serial {
         wait(5, self.stream.write_all(frame))
     }
     fn read(&mut self) -> Result<Vec<u8>> {
-        wait(5, async {
-            loop {
-                if let Some(data) = self.frames.take()? {
-                    return Ok(data);
-                }
-                if self.stream.read_buf(&mut self.frames.bytes).await? == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-            }
-        })
+        wait(5, read_serial(&mut self.stream, &mut self.frames))
     }
 }
 

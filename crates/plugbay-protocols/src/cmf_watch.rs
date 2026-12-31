@@ -82,12 +82,21 @@ pub fn frame(op: u32, data: &[u8], key: Option<&Key>) -> Result<Vec<u8>> {
     buf.extend(body);
     Ok(buf)
 }
+/// Some firmware advertises 52 bytes but sends just the 48-byte proof.
+/// A serial reader may also receive the CRC in the next notification.
+pub fn omitted_proof_crc(raw: &[u8]) -> Option<[u8; 4]> {
+    if raw.len() == 59 && raw.starts_with(&[PREFIX, 0, 52, 255, 255, 0, 1, 0, 1, 0, 0x48]) {
+        Some(crc32fast::hash(&raw[11..]).to_le_bytes())
+    } else {
+        None
+    }
+}
 pub fn parse(raw: &[u8], key: Option<&Key>) -> Result<(u32, Vec<u8>)> {
     check((15..=4123).contains(&raw.len()) && raw[0] == PREFIX && raw[5..9] == [0, 1, 0, 1])?;
     let len = 11 + u16::from_be_bytes([raw[1], raw[2]]) as usize;
     let op = u32::from_be_bytes([raw[3], raw[4], raw[9], raw[10]]);
-    check(key.is_none() == matches!(op, PAIR | PROOF))?; // Some watch firmware counts but omits the four plaintext proof CRC bytes.
-    if op == PROOF && len == 63 && raw.len() == 59 {
+    check(key.is_none() == matches!(op, PAIR | PROOF))?;
+    if omitted_proof_crc(raw).is_some() {
         return Ok((op, raw[11..].to_vec()));
     }
     check(raw.len() == len)?;

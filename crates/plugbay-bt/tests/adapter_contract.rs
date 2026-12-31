@@ -404,3 +404,149 @@ mod usb {
         }
     }
 }
+
+#[test]
+fn dropping_controller_cancels_queued_work_without_waiting_for_scan() {
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let worker = Controller::spawn_with({
+        let gate = gate.clone();
+        move || BlockingScan(gate)
+    });
+    let running = worker.send(Action::Scan).unwrap();
+    let (state, ready) = &*gate;
+    let mut locked = ready
+        .wait_timeout_while(
+            state.lock().unwrap(),
+            std::time::Duration::from_secs(3),
+            |s| !s.0,
+        )
+        .unwrap()
+        .0;
+    assert!(locked.0);
+    let queued = worker.send(Action::Scan).unwrap();
+    drop(worker);
+    locked.1 = true;
+    ready.notify_all();
+    drop(locked);
+    running.blocking_recv().unwrap().unwrap();
+    assert!(queued.blocking_recv().is_err());
+}
+
+#[test]
+fn disconnect_during_open_drops_the_link_before_handshake() {
+    struct Opening(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+    impl RadioAdapter for Opening {
+        fn scan(&mut self) -> Scan {
+            Adapter { first: false }.scan()
+        }
+        fn open(&mut self, _: &DeviceId, _: DeviceModel) -> io::Result<Box<dyn Transport>> {
+            self.0.send(()).unwrap();
+            self.1
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+            struct Unused;
+            impl Transport for Unused {
+                fn write(&mut self, _: &[u8]) -> io::Result<()> {
+                    panic!("superseded write")
+                }
+                fn read(&mut self) -> io::Result<Vec<u8>> {
+                    panic!("superseded read")
+                }
+            }
+            Ok(Box::new(Unused))
+        }
+    }
+    let (started, ready) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let worker = Controller::spawn_with(move || Opening(started, wait));
+    worker
+        .send(Action::Scan)
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let opening = worker.send(Action::Connect(id())).unwrap();
+    ready
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap();
+    let closing = worker.send(Action::Disconnect(id())).unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(
+        opening.blocking_recv().unwrap(),
+        Err(TransportError::Disconnected(_))
+    ));
+    closing.blocking_recv().unwrap().unwrap();
+    let snap = worker.store.snapshot();
+    assert_eq!(snap.devices[0].connection, Connection::Disconnected);
+    assert!(snap.devices[0].last_sync.is_none());
+}
+
+#[test]
+fn dropping_controller_during_refresh_stops_before_next_wire_operation() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+    struct GatedLink {
+        peer: MockTransport,
+        calls: Arc<AtomicUsize>,
+        started: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl Transport for GatedLink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.peer.write(bytes)
+        }
+        fn read(&mut self) -> io::Result<Vec<u8>> {
+            // Three initial FreeBuds reads: battery, ANC, EQ. Block the first poll.
+            if self.calls.load(Ordering::SeqCst) == 4 {
+                self.started.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            self.peer.read()
+        }
+    }
+    struct Radio(Option<GatedLink>);
+    impl RadioAdapter for Radio {
+        fn scan(&mut self) -> Scan {
+            Scan {
+                classic: Ok(vec![(id(), DeviceModel::HuaweiFreeBuds5i)]),
+                ble: Ok(vec![]),
+            }
+        }
+        fn open(&mut self, _: &DeviceId, _: DeviceModel) -> io::Result<Box<dyn Transport>> {
+            Ok(Box::new(self.0.take().unwrap()))
+        }
+    }
+    let (started, wait) = mpsc::channel();
+    let (go, release) = mpsc::channel();
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let worker = Controller::spawn_with(move || {
+        Radio(Some(GatedLink {
+            peer: MockTransport::new(DeviceModel::HuaweiFreeBuds5i, [60, 70, 80]),
+            calls,
+            started,
+            release,
+        }))
+    });
+    for action in [Action::Scan, Action::Connect(id())] {
+        worker
+            .send(action)
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+    }
+    let refresh = worker.send(Action::Refresh).unwrap();
+    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop(worker);
+    go.send(()).unwrap();
+    assert!(matches!(
+        refresh.blocking_recv().unwrap(),
+        Err(TransportError::Disconnected(_))
+    ));
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+}

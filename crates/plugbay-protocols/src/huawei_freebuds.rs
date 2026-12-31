@@ -10,7 +10,9 @@ pub const ANC: u16 = 0x2b2a;
 pub const SET: u16 = 0x2b04;
 pub const PUSH: u16 = 0x2b03;
 pub fn frame(cmd: u16, tlvs: &[(u8, &[u8])]) -> Result<Vec<u8>> {
-    let mut a = vec![0x5a, 0, 0, 0];
+    check(tlvs.len() <= (4096 - 6) / 2)?;
+    let mut a = Vec::with_capacity(8 + 2 * tlvs.len());
+    a.extend([PREFIX, 0, 0, 0]);
     a.extend(cmd.to_be_bytes());
     for (tag, val) in tlvs {
         a.extend([*tag, u8::try_from(val.len()).map_err(|_| invalid())?]);
@@ -84,6 +86,23 @@ pub fn mode(n: u8) -> Result<Mode> {
 mod tests {
     use super::*;
     use hex_literal::hex;
+    #[test]
+    fn truncated_tlv_even_with_correct_crc_and_maximum_valid_frame() {
+        let mut wire = frame(BATTERY, &[(2, &[0, 100, 255])]).unwrap();
+        wire.truncate(wire.len() - 2);
+        wire[7] = 4;
+        wire.extend(xmodem(&wire).to_be_bytes());
+        assert!(parse(&wire).is_err());
+        let full = [42; 255];
+        let mut fields = vec![(3, full.as_slice()); 15];
+        fields.push((4, &full[..233]));
+        let wire = frame(BATTERY, &fields).unwrap();
+        assert_eq!(wire.len(), 4098);
+        assert_eq!(parse(&wire).unwrap().fields.len(), 16);
+        fields.push((5, &[]));
+        assert!(frame(BATTERY, &fields).is_err());
+    }
+
     #[test]
     fn published_5i() {
         let wire = hex!("5a0009000108010002000300fbb9");

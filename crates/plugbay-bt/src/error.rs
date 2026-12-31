@@ -45,6 +45,30 @@ impl From<io::Error> for TransportError {
 }
 
 impl TransportError {
+    /// Stable, non-localized diagnostics. Never includes the adapter's text or address.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::PermissionDenied(_) => "bt.permission_denied",
+            Self::AdapterOff(_) => "bt.adapter_off",
+            Self::AdapterUnavailable(_) => "bt.adapter_unavailable",
+            Self::Timeout(_) => "bt.timeout",
+            Self::DeviceRejected(_) => "bt.rejected",
+            Self::Protocol(_) => "bt.protocol",
+            Self::DeviceNotFound(_) => "bt.not_found",
+            Self::Disconnected(_) => "bt.disconnected",
+            Self::Unsupported(_) => "bt.unsupported",
+            Self::Usb(e) => match e.kind() {
+                io::ErrorKind::NotFound => "usb.not_found",
+                io::ErrorKind::TimedOut => "usb.timeout",
+                io::ErrorKind::PermissionDenied => "usb.permission_denied",
+                io::ErrorKind::InvalidData => "usb.invalid_data",
+                _ => "usb.io",
+            },
+            Self::Other(_) => "bt.io",
+            Self::Scan { .. } => "bt.scan",
+        }
+    }
+
     /// Only these messages enter the UI and activity log, never raw OS data.
     pub fn message(&self) -> String {
         match self {
