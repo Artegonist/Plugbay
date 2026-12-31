@@ -12,6 +12,7 @@ use objc2_io_bluetooth::{
 use std::{
     ffi::c_void,
     sync::{
+        OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
@@ -160,10 +161,23 @@ pub(super) fn scan() -> Result<Found> {
 }
 
 struct Callback {
+    opened: OnceLock<i32>,
     tx: SyncSender<Vec<u8>>,
     lost: AtomicBool,
 }
 impl Callback {
+    fn new() -> (Self, Receiver<Vec<u8>>) {
+        // One run-loop turn can deliver a whole burst, ACK and reply before
+        // the next read. Size for one callback per frame, still fail on loss.
+        let (tx, rx) = sync_channel(plugbay_protocols::drivers::REPLY_WINDOW);
+        let callback = Self {
+            opened: OnceLock::new(),
+            tx,
+            lost: AtomicBool::new(false),
+        };
+        (callback, rx)
+    }
+
     fn push(&self, bytes: &[u8]) {
         if !self.lost.load(Ordering::Acquire) && self.tx.try_send(bytes.to_vec()).is_err() {
             self.lost.store(true, Ordering::Release);
@@ -187,6 +201,11 @@ define_class!(
     struct Delegate;
     unsafe impl NSObjectProtocol for Delegate {}
     impl Delegate {
+        // SAFETY: the SDK passes a nullable channel and an IOReturn (signed 32 bits).
+        #[unsafe(method(rfcommChannelOpenComplete:status:))]
+        unsafe fn opened(&self, _channel: Option<&Channel>, status: i32) {
+            let _ = self.ivars().opened.set(status);
+        }
         // SAFETY: matches the IOBluetoothRFCOMMChannelDelegate selector ABI.
         #[unsafe(method(rfcommChannelData:data:length:))]
         unsafe fn receive(&self,_channel:&Channel,ptr:*mut c_void,len:usize){
@@ -206,16 +225,43 @@ struct Serial {
     rx: Receiver<Vec<u8>>,
     frames: Frames,
 }
+
+// A successful start can mean either a pending open or an existing channel.
+// Keep ownership here so even a failed open drops the channel before a retry.
+fn finish_open<T>(
+    status: i32,
+    channel: Option<T>,
+    mut poll: impl FnMut(&T) -> (Option<i32>, bool),
+    mut pump: impl FnMut(),
+    timeout: Duration,
+) -> Result<T> {
+    check_status("openRFCOMMChannelAsync", status)?;
+    let channel = channel
+        .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "IOBluetooth: RFCOMM не открыт"))?;
+    let started = Instant::now();
+    loop {
+        let (completion, is_open) = poll(&channel);
+        if let Some(status) = completion {
+            check_status("rfcommChannelOpenComplete", status)?;
+            return Ok(channel);
+        }
+        if is_open {
+            return Ok(channel);
+        }
+        if started.elapsed() >= timeout {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        pump();
+    }
+}
+
 pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
     autoreleasepool(|_| {
         powered_adapter()?;
-        let (tx, rx) = sync_channel(64);
-        let delegate = Delegate::alloc().set_ivars(Callback {
-            tx,
-            lost: AtomicBool::new(false),
-        });
-        // SAFETY: init is called once, temporary pointers reference live values for each synchronous
-        // call. The framework retains the channel and we own its delegate until closeChannel.
+        let (callback, rx) = Callback::new();
+        let delegate = Delegate::alloc().set_ivars(callback);
+        // SAFETY: init runs once. The out parameter is valid for the duration of the
+        // method call; Serial retains the channel and delegate until closeChannel.
         unsafe {
             let delegate: Retained<Delegate> = msg_send![super(delegate), init];
             let device = Device::deviceWithAddressString(Some(&NSString::from_str(&id.0)))
@@ -226,20 +272,31 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
                 sdp_port(&device, m)?
             };
             let mut channel = None;
-            let status = device.openRFCOMMChannelSync_withChannelID_delegate(
+            let status = device.openRFCOMMChannelAsync_withChannelID_delegate(
                 Some(&mut channel),
                 port,
                 Some(&delegate),
             );
-            check_status("openRFCOMMChannelSync", status)?;
-            Ok(Box::new(Serial {
-                channel: channel.ok_or_else(|| {
-                    io::Error::new(ErrorKind::NotConnected, "IOBluetooth: RFCOMM не открыт")
-                })?,
+            let pending = channel.map(|channel| Serial {
+                channel,
                 delegate,
                 rx,
                 frames: Frames::new(m),
-            }) as Box<dyn Transport>)
+            });
+            // On a worker thread the synchronous API can return kIOReturnError
+            // before macOS delivers the completion. Pump the worker's run loop
+            // for this attempt only; never issue a second open while it is pending.
+            let serial = finish_open(
+                status,
+                pending,
+                |s| (s.delegate.ivars().opened.get().copied(), s.channel.isOpen()),
+                || {
+                    pump_run_loop();
+                    std::thread::sleep(Duration::from_millis(2));
+                },
+                Duration::from_secs(10),
+            )?;
+            Ok(Box::new(serial) as Box<dyn Transport>)
         }
     })
 }
@@ -294,17 +351,98 @@ mod tests {
     use crate::TransportError;
 
     #[test]
-    fn lost_callback_fragment_permanently_invalidates_stream() {
-        let (tx, rx) = sync_channel(1);
-        let callback = Callback {
-            tx,
-            lost: AtomicBool::new(false),
+    fn pending_open_pumps_until_completion_and_retry_uses_a_fresh_delegate() {
+        use std::rc::Rc;
+
+        let stale = Rc::new(OnceLock::<i32>::new());
+        let poll = |attempt: &Rc<OnceLock<i32>>| (attempt.get().copied(), false);
+        let timeout = finish_open(
+            0,
+            Some(stale.clone()),
+            poll,
+            || unreachable!(),
+            Duration::ZERO,
+        );
+        assert_eq!(timeout.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(Rc::strong_count(&stale), 1);
+
+        let retry = Rc::new(OnceLock::new());
+        let mut pumps = 0;
+        let channel = finish_open(
+            0,
+            Some(retry.clone()),
+            poll,
+            || {
+                pumps += 1;
+                match pumps {
+                    1 => stale.set(0x0e).unwrap(), // late failure from the timed out open
+                    2 => retry.set(0).unwrap(),
+                    _ => panic!("completion was ignored"),
+                }
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(Rc::ptr_eq(&channel, &retry));
+        assert_eq!(pumps, 2);
+    }
+
+    #[test]
+    fn existing_channel_needs_no_callback_but_a_reported_failure_wins() {
+        let existing = |completion| {
+            finish_open(
+                0,
+                Some(()),
+                |_| (completion, true),
+                || unreachable!(),
+                Duration::ZERO,
+            )
         };
-        callback.push(&[1]);
+        existing(None).unwrap();
+        let error = existing(Some(0x0e)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+        assert!(error.to_string().contains("rfcommChannelOpenComplete"));
+    }
+
+    #[test]
+    fn missing_channel_does_not_mask_an_immediate_open_error() {
+        let start = |status| {
+            finish_open::<()>(
+                status,
+                None,
+                |_| unreachable!(),
+                || unreachable!(),
+                Duration::ZERO,
+            )
+            .unwrap_err()
+        };
+        assert_eq!(start(0).kind(), ErrorKind::NotConnected);
+        assert_eq!(
+            start(0xe000_02e2_u32 as i32).kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn callback_keeps_a_burst_and_reply_but_permanently_rejects_a_lost_fragment() {
+        let (callback, rx) = Callback::new();
+        for seq in 0..64 {
+            callback.push(&[seq]);
+        }
+        callback.push(b"ack");
+        callback.push(b"reply");
         callback.check().unwrap();
+        for seq in 0..64 {
+            assert_eq!(rx.try_recv().unwrap(), [seq]);
+        }
+        assert_eq!(rx.try_recv().unwrap(), b"ack");
+        assert_eq!(rx.try_recv().unwrap(), b"reply");
+
+        for _ in 0..=plugbay_protocols::drivers::REPLY_WINDOW {
+            callback.push(&[1]);
+        }
+        rx.try_iter().for_each(drop);
         callback.push(&[2]);
-        assert_eq!(rx.recv().unwrap(), [1]);
-        callback.push(&[3]);
         assert!(rx.try_recv().is_err());
         assert!(matches!(
             TransportError::from(callback.check().unwrap_err()),
@@ -315,14 +453,14 @@ mod tests {
     #[test]
     fn io_bluetooth_keeps_operation_and_status_and_distinguishes_refusal() {
         let failure = |status| {
-            TransportError::from(check_status("openRFCOMMChannelSync", status as i32).unwrap_err())
+            TransportError::from(check_status("openRFCOMMChannelAsync", status as i32).unwrap_err())
         };
         let denied = failure(0xe000_02e2_u32);
         assert!(matches!(denied, TransportError::PermissionDenied(_)));
         assert!(
             denied
                 .to_string()
-                .contains("openRFCOMMChannelSync: 0xe00002e2")
+                .contains("openRFCOMMChannelAsync: 0xe00002e2")
         );
         assert!(matches!(failure(0x0e), TransportError::DeviceRejected(_)));
         assert!(matches!(failure(0xe000_02d6), TransportError::Timeout(_)));
