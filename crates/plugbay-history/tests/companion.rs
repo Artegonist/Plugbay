@@ -201,3 +201,54 @@ fn corrupt_archived_duration_is_rejected_before_summary_or_merge() {
     assert!(load(&archive).is_err());
     assert!(import_companion(EXAMPLE, &archive).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn archive_cannot_redirect_writes_or_overwrite_the_selected_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("history.db");
+    let source = dir.path().join("data.json");
+    std::fs::write(&source, EXAMPLE).unwrap();
+    assert!(plugbay_history::import(&source, &source).is_err());
+    assert_eq!(std::fs::read(&source).unwrap(), EXAMPLE);
+    let target = dir.path().join("target.db");
+    std::os::unix::fs::symlink(&target, &archive).unwrap();
+    assert!(load(&archive).is_err());
+    assert!(import_companion(EXAMPLE, &archive).is_err());
+    assert!(!target.exists());
+    import_companion(EXAMPLE, &target).unwrap();
+    let before = std::fs::read(&target).unwrap();
+    assert!(load(&archive).is_err());
+    assert!(import_companion(EXAMPLE, &archive).is_err());
+    let alias = dir.path().join("alias.db");
+    std::fs::hard_link(&target, &alias).unwrap();
+    assert!(import_companion(EXAMPLE, &alias).is_err());
+    assert_eq!(std::fs::read(target).unwrap(), before);
+}
+
+#[test]
+fn mismatched_source_is_not_merged_and_metadata_is_never_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("db/history.db");
+    let mut value = example();
+    value["source"]["app_id"] = "../outside.db".into();
+    let raw = serde_json::to_vec(&value).unwrap();
+    import_companion(&raw, &archive).unwrap();
+    assert!(!dir.path().join("outside.db").exists());
+    let db = rusqlite::Connection::open(&archive).unwrap();
+    db.execute(
+        "UPDATE watch_history SET payload=json_set(payload, '$.id', 'unrelated')",
+        [],
+    )
+    .unwrap();
+    assert!(load(&archive).is_err());
+    assert!(import_companion(&raw, &archive).is_err());
+    let saved: String = db
+        .query_row(
+            "SELECT json_extract(payload, '$.id') FROM watch_history",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, "unrelated");
+}

@@ -3450,6 +3450,7 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

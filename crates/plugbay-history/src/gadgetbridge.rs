@@ -53,8 +53,14 @@ pub(crate) fn read(path: &Path) -> Result<Vec<DeviceHistory>> {
         return Err("Выберите базу активности Gadgetbridge размером до 512 МБ".into());
     }
     let mut header = [0; 16];
-    fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut header))
+    crate::storage::open_input(path)
+        .and_then(|mut f| {
+            let metadata = f.metadata()?;
+            if !metadata.is_file() || metadata.len() > MAX_FILE {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            f.read_exact(&mut header)
+        })
         .map_err(problem)?;
     if &header != b"SQLite format 3\0" {
         return Err("Нужен Database export Gadgetbridge (.db), а не ZIP или файл настроек".into());
