@@ -34,7 +34,7 @@ pub struct Receiver {
     inner: Arc<Session>,
 }
 struct Session {
-    handle: Handle,
+    _server: ServerGuard,
     expiry: tokio::task::AbortHandle,
     shared: Arc<Shared>,
     fingerprint: String,
@@ -44,10 +44,16 @@ struct Session {
     #[cfg(test)]
     certificate: Vec<u8>,
 }
+// Own shutdown before the first await after spawning, including cancelled starts.
+struct ServerGuard(Handle);
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
 impl Drop for Session {
     fn drop(&mut self) {
         self.expiry.abort();
-        self.handle.shutdown();
     }
 }
 impl std::fmt::Debug for Receiver {
@@ -63,7 +69,7 @@ struct Shared {
     pair: AsyncMutex<Option<Pair>>,
     status: Mutex<Status>,
     archive: PathBuf,
-    imports: AsyncMutex<()>,
+    imports: Arc<AsyncMutex<()>>,
 }
 struct Pair {
     id: String,
@@ -132,7 +138,7 @@ impl Receiver {
             pair: AsyncMutex::new(None),
             status: Mutex::new(Status::default()),
             archive,
-            imports: AsyncMutex::new(()),
+            imports: Arc::new(AsyncMutex::new(())),
         });
         let app = Router::new()
             .route("/v1/pair", post(pair))
@@ -151,6 +157,7 @@ impl Receiver {
             .http1()
             .timer(hyper_util::rt::TokioTimer::new())
             .header_read_timeout(Duration::from_secs(10));
+        let guard = ServerGuard(handle.clone());
         let status = shared.clone();
         tokio::spawn(async move {
             if server.serve(app.into_make_service()).await.is_err() {
@@ -163,14 +170,15 @@ impl Receiver {
         let expiry_shared = shared.clone();
         let expiry = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(300)).await;
-            if expiry_shared.pair.lock().await.is_none() {
+            let paired = expiry_shared.pair.lock().await;
+            if paired.is_none() {
                 expiry_shared.status.lock().unwrap().expired = true;
                 expiry_handle.shutdown();
             }
         });
         Ok(Self {
             inner: Arc::new(Session {
-                handle,
+                _server: guard,
                 expiry: expiry.abort_handle(),
                 shared,
                 fingerprint,
@@ -190,7 +198,7 @@ impl Receiver {
     }
     pub fn pairing_url(&self, address: Ipv4Addr) -> Option<String> {
         let status = self.status();
-        if status.phone.is_some() || status.expired || now() > self.inner.expires {
+        if status.phone.is_some() || status.expired || now() >= self.inner.expires {
             return None;
         }
         Some(format!(
@@ -207,6 +215,105 @@ mod tests {
         "../../../mobile/apple/Tests/PlugbayBridgeCoreTests/Fixtures/snapshot-v1.json"
     );
     const ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared {
+            code: "synthetic".into(),
+            expires: now() + 60_000,
+            pair: AsyncMutex::new(None),
+            status: Mutex::new(Status::default()),
+            archive: PathBuf::new(),
+            imports: Arc::new(AsyncMutex::new(())),
+        })
+    }
+
+    #[tokio::test]
+    async fn pairing_and_snapshot_share_uuid_rules() {
+        let state = shared();
+        let request = |id: &str| {
+            Json(PairRequest {
+                version: 1,
+                installation_id: id.into(),
+                name: "Test".into(),
+                code: state.code.clone(),
+            })
+        };
+        let invalid = "a".repeat(36);
+        assert!(matches!(
+            pair(State(state.clone()), request(&invalid)).await,
+            Err((StatusCode::BAD_REQUEST, _))
+        ));
+        let mut body: serde_json::Value = serde_json::from_slice(EXAMPLE).unwrap();
+        body["installation_id"] = invalid.into();
+        assert!(plugbay_history::inspect_companion(&serde_json::to_vec(&body).unwrap()).is_err());
+        let id = "AABBCCDD-1234-4000-8000-000000000001";
+        let _paired = pair(State(state.clone()), request(id)).await.unwrap();
+        assert!(
+            pair(State(state.clone()), request(&id.to_ascii_lowercase()))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_keeps_lock_and_notifies_after_commit() {
+        let state = shared();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let first = tokio::spawn(commit_snapshot(state.clone(), move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(())
+        }));
+        ready.await.unwrap();
+        first.abort();
+        assert!(matches!(first.await, Err(e) if e.is_cancelled()));
+        assert!(state.imports.try_lock().is_err());
+        release.send(()).unwrap();
+        let before = state.clone();
+        let _receipt = commit_snapshot(state.clone(), move || {
+            assert_eq!(before.status.lock().unwrap().revision, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.status.lock().unwrap().revision, 2);
+    }
+
+    #[tokio::test]
+    async fn expired_session_cannot_pair_even_after_clock_rollback() {
+        let state = shared();
+        state.status.lock().unwrap().expired = true;
+        let request = PairRequest {
+            version: 1,
+            code: state.code.clone(),
+            installation_id: ID.into(),
+            name: "Test".into(),
+        };
+        assert!(matches!(
+            pair(State(state.clone()), Json(request)).await,
+            Err((StatusCode::UNAUTHORIZED, _))
+        ));
+        assert!(state.pair.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_releases_listener_before_session_exists() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = Handle::new();
+        let guard = ServerGuard(handle.clone());
+        let server = axum_server::from_tcp(listener).handle(handle.clone());
+        let task = tokio::spawn(server.serve(Router::new().into_make_service()));
+        handle.listening().await.unwrap();
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(TcpListener::bind(address).is_ok());
+    }
 
     #[tokio::test]
     async fn https_pairing_requires_the_code_and_only_the_paired_phone_can_send() {
@@ -285,6 +392,16 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
+        let invalid = client
+            .post(format!("{base}/v1/snapshot"))
+            .bearer_auth(&pair.token)
+            .body("{")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(receiver.status().revision, 0);
+        assert!(!archive.exists());
         for _ in 0..2 {
             let response = client
                 .post(format!("{base}/v1/snapshot"))
@@ -330,14 +447,10 @@ async fn pair(
     State(shared): State<Arc<Shared>>,
     Json(request): Json<PairRequest>,
 ) -> ApiResult<PairResponse> {
-    if request.version != 1 || now() > shared.expires || !equal(&request.code, &shared.code) {
+    if request.version != 1 || !equal(&request.code, &shared.code) {
         return Err((StatusCode::UNAUTHORIZED, "Код недействителен или истёк"));
     }
-    if request.installation_id.len() != 36
-        || !request
-            .installation_id
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-')
+    if !plugbay_history::valid_installation_id(&request.installation_id)
         || request.name.trim().is_empty()
         || request.name.len() > 120
         || request.name.chars().any(char::is_control)
@@ -345,8 +458,11 @@ async fn pair(
         return Err((StatusCode::BAD_REQUEST, "Некорректное описание телефона"));
     }
     let mut paired = shared.pair.lock().await;
+    if now() >= shared.expires || shared.status.lock().unwrap().expired {
+        return Err((StatusCode::UNAUTHORIZED, "Код недействителен или истёк"));
+    }
     if let Some(paired) = &*paired {
-        if paired.id != request.installation_id {
+        if !paired.id.eq_ignore_ascii_case(&request.installation_id) {
             return Err((
                 StatusCode::CONFLICT,
                 "К этому сеансу уже подключён другой телефон",
@@ -394,36 +510,55 @@ async fn snapshot(
         };
         pair.id.clone()
     };
-    let parsed = plugbay_history::CompanionSnapshot::parse(&body).map_err(|_| {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Нет доступных измерений или формат пакета не поддерживается",
-        )
-    })?;
-    if !parsed.installation_id.eq_ignore_ascii_case(&id) {
+    let parsed =
+        tokio::task::spawn_blocking(move || plugbay_history::PreparedCompanion::parse(&body))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Не удалось обработать снимок",
+                )
+            })?
+            .map_err(|_| {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Нет доступных измерений или формат пакета не поддерживается",
+                )
+            })?;
+    if !parsed.installation_id().eq_ignore_ascii_case(&id) {
         return Err((
             StatusCode::FORBIDDEN,
             "Источник не принадлежит этому телефону",
         ));
     }
-    let _serial = shared.imports.lock().await;
     let archive = shared.archive.clone();
-    let result =
-        tokio::task::spawn_blocking(move || plugbay_history::import_companion(&body, &archive))
-            .await;
+    commit_snapshot(shared, move || parsed.save(&archive).map(|_| ())).await
+}
+
+async fn commit_snapshot(
+    shared: Arc<Shared>,
+    write: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> ApiResult<Receipt> {
+    // Cancelling an HTTP future cannot interrupt SQLite. Keep serialization and
+    // publication in the same task as the commit, even if the caller goes away.
+    let serial = shared.imports.clone().lock_owned().await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _serial = serial;
+        write()?;
+        let received_at = now();
+        let mut status = shared.status.lock().unwrap();
+        status.received_at = Some(received_at);
+        status.revision += 1;
+        status.error = None;
+        Ok::<_, String>(Receipt {
+            version: 1,
+            received_at,
+            experimental: true,
+        })
+    })
+    .await;
     match result {
-        Ok(Ok(_)) => {
-            let received_at = now();
-            let mut status = shared.status.lock().unwrap();
-            status.received_at = Some(received_at);
-            status.revision += 1;
-            status.error = None;
-            Ok(Json(Receipt {
-                version: 1,
-                received_at,
-                experimental: true,
-            }))
-        }
+        Ok(Ok(receipt)) => Ok(Json(receipt)),
         _ => Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             "Не удалось сохранить снимок. Проверьте историю и время на телефоне",
