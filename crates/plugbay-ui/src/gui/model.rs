@@ -115,9 +115,11 @@ impl Art {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Pose {
+    pub id: DeviceId,
     pub model: Art,
     pub size: f32,
     pub matrices: [[f32; 16]; 4],
+    pub opacity: [f32; 4],
     pub strap: [f32; 4],
     pub finish: Finish,
     pub interactive: bool,
@@ -243,7 +245,7 @@ pub(super) struct Studio {
     dial: gpu::TextureView,
     sampler: gpu::Sampler,
     meshes: HashMap<Art, Mesh>,
-    targets: HashMap<(Art, u32), Target>,
+    targets: HashMap<(DeviceId, u32), Target>,
 }
 const COLOR: gpu::TextureFormat = gpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth24Plus;
@@ -307,6 +309,8 @@ impl shader::Pipeline for Studio {
                     compilation_options: Default::default(),
                     targets: &[Some(gpu::ColorTargetState {
                         format: if is_scene { COLOR } else { format },
+                        // Keep only the closest surface while a part fades;
+                        // blending its triangles exposes internal faces.
                         blend: (!is_scene).then_some(gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: gpu::ColorWrites::ALL,
                     })],
@@ -364,7 +368,7 @@ impl Studio {
         let resolved = view(COLOR, 1, Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING);
         let uniforms = device.create_buffer(&gpu::BufferDescriptor {
             label: None,
-            size: 272,
+            size: 288,
             usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
@@ -424,9 +428,9 @@ impl shader::Primitive for Pose {
         let size = (bounds.height * viewport.scale_factor())
             .round()
             .clamp(32., 1024.) as u32;
-        let key = (self.model, self.size.to_bits());
+        let key = (self.id.clone(), self.size.to_bits());
         if p.targets.get(&key).is_none_or(|target| target.size != size) {
-            p.targets.insert(key, p.target(device, size));
+            p.targets.insert(key.clone(), p.target(device, size));
         }
         let Some(target) = p.targets.get_mut(&key) else {
             return;
@@ -442,6 +446,7 @@ impl shader::Primitive for Pose {
             .or_insert_with(|| Mesh::load(device, self.model));
         queue.write_buffer(&target.uniforms, 0, bytemuck::cast_slice(&self.matrices));
         queue.write_buffer(&target.uniforms, 256, bytemuck::cast_slice(&self.strap));
+        queue.write_buffer(&target.uniforms, 272, bytemuck::cast_slice(&self.opacity));
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
@@ -474,7 +479,7 @@ impl shader::Primitive for Pose {
         queue.submit([encoder.finish()]);
     }
     fn draw(&self, p: &Studio, pass: &mut gpu::RenderPass<'_>) -> bool {
-        let target = &p.targets[&(self.model, self.size.to_bits())];
+        let target = &p.targets[&(self.id.clone(), self.size.to_bits())];
         pass.set_pipeline(&p.display);
         pass.set_bind_group(0, &target.display, &[]);
         pass.draw(0..3, 0..1);
@@ -502,6 +507,12 @@ mod tests {
             assert!(n > 0, "{model:?}");
             let (points, triangles) = raw[4..].split_at(n.checked_mul(16).unwrap());
             assert_eq!(points.len(), n * 16);
+            for point in points.as_chunks::<16>().0 {
+                assert!(
+                    (0..4).contains(&i16::from_le_bytes([point[6], point[7]])),
+                    "{model:?}"
+                );
+            }
             assert!(!triangles.is_empty(), "{model:?}");
             assert_eq!(triangles.len() % 12, 0, "{model:?}");
             assert!(u32::try_from(triangles.len()).is_ok(), "{model:?}");
@@ -514,5 +525,123 @@ mod tests {
             .to_rgba8();
         assert!(dial.width() > 0 && dial.height() > 0);
         assert!(dial.width() <= 2048 && dial.height() <= 2048);
+    }
+
+    #[cfg(feature = "capture")]
+    #[tokio::test]
+    async fn component_opacity_renders_independent_parts_on_the_local_gpu() {
+        use shader::{Pipeline, Primitive};
+        let instance = gpu::Instance::default();
+        let adapter = instance
+            .request_adapter(&gpu::RequestAdapterOptions::default())
+            .await
+            .expect("capture verification needs a GPU");
+        let (device, queue) = adapter
+            .request_device(&gpu::DeviceDescriptor::default())
+            .await
+            .unwrap();
+        let mut studio = Studio::new(&device, &queue, COLOR);
+        let size = 256;
+        let viewport = shader::Viewport::with_physical_size(Size::new(size, size), 1.);
+        let bounds = Rectangle::with_size(Size::new(size as f32, size as f32));
+        let output = device.create_texture(&texture(
+            size,
+            size,
+            COLOR,
+            1,
+            gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
+        ));
+        let view = output.create_view(&Default::default());
+        let readback = device.create_buffer(&gpu::BufferDescriptor {
+            label: None,
+            size: u64::from(size * size * 4),
+            usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut frames = Vec::new();
+        for (name, opacity) in [
+            ("open", [1.; 4]),
+            ("case-fading", [0.5, 0.5, 1., 1.]),
+            ("closed", [0., 0., 1., 1.]),
+            ("right", [0., 0., 0., 1.]),
+            ("reopened", [1.; 4]),
+        ] {
+            let pose = Pose {
+                id: DeviceId("gpu-tws".into()),
+                model: Art::Freebuds,
+                size: size as f32,
+                matrices: visuals::transforms(Art::Freebuds, 1., 0.),
+                opacity,
+                strap: [0.22, 0.23, 0.25, 0.],
+                finish: Finish::Graphite,
+                interactive: false,
+                software: false,
+            };
+            pose.prepare(&mut studio, &device, &queue, &bounds, &viewport);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                    color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: gpu::Operations {
+                            load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT),
+                            store: gpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                Primitive::draw(&pose, &studio, &mut pass);
+            }
+            encoder.copy_texture_to_buffer(
+                output.as_image_copy(),
+                gpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: gpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size * 4),
+                        rows_per_image: None,
+                    },
+                },
+                gpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            readback
+                .slice(..)
+                .map_async(gpu::MapMode::Read, move |result| {
+                    tx.send(result).unwrap();
+                });
+            device.poll(gpu::PollType::wait_indefinitely()).unwrap();
+            rx.recv().unwrap().unwrap();
+            let pixels = readback.slice(..).get_mapped_range().to_vec();
+            readback.unmap();
+            if let Some(dir) = std::env::var_os("PLUGBAY_TWS_GPU_DUMP") {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("{name}.rgba")),
+                    &pixels,
+                )
+                .unwrap();
+            }
+            frames.push(pixels);
+        }
+        let visible = |frame: &[u8]| frame.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        assert!(visible(&frames[0]) > visible(&frames[2]));
+        assert!(visible(&frames[2]) > visible(&frames[3]));
+        assert!(visible(&frames[3]) > 0);
+        assert!(
+            frames[1]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| (1..255).contains(&p[3]))
+        );
+        assert_eq!(frames[0], frames[4]);
     }
 }

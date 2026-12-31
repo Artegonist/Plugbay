@@ -527,6 +527,7 @@ impl App {
                             self.visuals.connection(d.id.clone(), connected(d));
                         }
                     }
+                    self.visuals.telemetry(&self.state, &next);
                     self.state = next;
                 }
             }

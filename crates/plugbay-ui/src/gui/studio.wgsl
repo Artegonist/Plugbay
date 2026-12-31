@@ -1,6 +1,6 @@
 // Rigid body transforms in camera space. The same sampler composites the
 // resolved linear-light samples and reads the two static dial textures.
-struct Uniforms { part: array<mat4x4f, 4>, strap: vec4f };
+struct Uniforms { part: array<mat4x4f, 4>, strap: vec4f, opacity: vec4f };
 @group(0) @binding(0) var<uniform> scene: Uniforms;
 @group(0) @binding(1) var linear_sampler: sampler;
 @group(0) @binding(2) var bitmap: texture_2d<f32>;
@@ -10,13 +10,14 @@ struct Surface {
     @location(1) uv: vec2f,
     @location(2) @interpolate(flat) mat: i32,
     @location(3) position: vec3f,
+    @location(4) @interpolate(flat) opacity: f32,
 };
 @vertex fn mesh(@location(0) point: vec4i, @location(1) normal: vec4i, @location(2) uv: vec2f) -> Surface {
     let m = scene.part[point.w];
     let pos = m * vec4f(vec3f(point.xyz) / 256., 1.);
     let n = normalize((m * vec4f(vec3f(normal.xyz), 0.)).xyz);
     let clip = vec4f(pos.xy, .5 - pos.z * .26, 1. - pos.z * .09);
-    return Surface(clip,n,uv,normal.w,pos.xyz);
+    return Surface(clip,n,uv,normal.w,pos.xyz,scene.opacity[point.w]);
 }
 fn softbox(r: vec3f, direction: vec3f, axis: vec3f, size: vec2f, blur: f32) -> f32 {
     let l = normalize(direction);
@@ -26,7 +27,11 @@ fn softbox(r: vec3f, direction: vec3f, axis: vec3f, size: vec2f, blur: f32) -> f
     let dist = abs(st) - size;
     return 1. - smoothstep(-blur,blur,max(dist.x,dist.y));
 }
+fn fade(rgb: vec3f, opacity: f32) -> vec4f {
+    return vec4f(rgb * opacity, opacity);
+}
 @fragment fn studio(s: Surface) -> @location(0) vec4f {
+    if s.opacity <= 0. { discard; }
     let n = normalize(s.n);
     let v = normalize(vec3f(0.,0.,6.)-s.position);
     let r = reflect(-v,n);
@@ -42,12 +47,12 @@ fn softbox(r: vec3f, direction: vec3f, axis: vec3f, size: vec2f, blur: f32) -> f
         case 3: { coat=vec4f(.86,.85,.83,.58); }
         case 4: { coat=vec4f(.35,.365,.39,.85); }
         case 5: { coat=vec4f(.92,.69,.27,.8); }
-        case 6: { return vec4f(.34,1.,.55,1.); }
+        case 6: { return fade(vec3f(.34,1.,.55),s.opacity); }
         case 7: { coat=vec4f(.19,.195,.215,.22); }
         case 8: { coat=vec4f(.055,.065,.08,.75); }
         case 10,11,14: { coat=vec4f(mix(vec3f(.285,.29,.31),vec3f(.80,.80,.785),silver),.61); }
         case 12: { coat=vec4f(scene.strap.rgb,.23); }
-        case 13: { return vec4f(dial*1.32+vec3f(.008,.01,.014)*max(.0,n.y+.5),1.); }
+        case 13: { return fade(dial*1.32+vec3f(.008,.01,.014)*max(.0,n.y+.5),s.opacity); }
         case 15: { coat=vec4f(1.,.355,.075,.53); }
         case 16: { coat=vec4f(1.,.323,.155,.36); }
         case 17: { coat=vec4f(.76,.17,.097,.3); }
@@ -71,11 +76,11 @@ fn softbox(r: vec3f, direction: vec3f, axis: vec3f, size: vec2f, blur: f32) -> f
         case 36: { coat=vec4f(scene.strap.rgb*.56,.76); }
         case 37: {
             let band = smoothstep(-.95,.18,r.x) * (1. - smoothstep(.35,1.,r.x));
-            return vec4f((.018 + .86*band*band)*(.5+scene.strap.rgb*.61),1.);
+            return fade((.018 + .86*band*band)*(.5+scene.strap.rgb*.61),s.opacity);
         }
         case 38: { coat=vec4f(scene.strap.rgb*.88,.13); }
         case 39: { coat=vec4f(.06,.08,.10,.15); }
-        case 40,41: { return vec4f(1.); }
+        case 40,41: { return fade(vec3f(1.),s.opacity); }
         case 42: { coat=vec4f(.055,.068,.083,.68); }
         default: {}
     }
@@ -100,7 +105,7 @@ fn softbox(r: vec3f, direction: vec3f, axis: vec3f, size: vec2f, blur: f32) -> f
         rgb = min(rgb,vec3f(.86)) + .15*max(rgb-.86,vec3f(0.));
     }
     if s.mat==14 { rgb = mix(rgb,vec3f(.67),dial.r); }
-    return vec4f(rgb,1.);
+    return fade(rgb,s.opacity);
 }
 struct Quad { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 @vertex fn quad(@builtin(vertex_index) i:u32)->Quad {

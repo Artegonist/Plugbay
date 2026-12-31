@@ -1,14 +1,18 @@
 use super::*;
 use iced::widget::column;
 
-fn cells(d: &DeviceState) -> Vec<(&'static str, Option<u8>)> {
+fn cells(d: &DeviceState) -> Vec<(&'static str, Option<u8>, bool)> {
     let b = &d.battery;
+    let stale = |s: plugbay_core::ComponentStatus| s.stale || !connected(d);
     if d.model.single_cell() || (b.device.is_some() && b.left.or(b.right).or(b.case).is_none()) {
-        vec![("Заряд", b.device)]
+        vec![("Заряд", b.device, stale(b.status.device))]
     } else {
-        let mut cells = vec![("Левый", b.left), ("Правый", b.right)];
+        let mut cells = vec![
+            ("Левый", b.left, stale(b.status.left)),
+            ("Правый", b.right, stale(b.status.right)),
+        ];
         if d.model != Model::TozoNc9Pro {
-            cells.push(("Кейс", b.case));
+            cells.push(("Кейс", b.case, stale(b.status.case)));
         }
         cells
     }
@@ -64,7 +68,17 @@ impl App {
         if connected(d) && !d.model.single_cell() {
             let levels = cells(d)
                 .into_iter()
-                .map(|(label, level)| format!("{label} {}", percent(level)))
+                .map(|(label, level, stale)| {
+                    format!(
+                        "{label} {}{}",
+                        percent(level),
+                        if stale && level.is_some() {
+                            " (сохранено)"
+                        } else {
+                            ""
+                        }
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("  ·  ");
             info = info.push(txt(levels, 12, p.secondary));
@@ -170,9 +184,15 @@ impl App {
     }
     fn levels(&self, p: Palette, d: &DeviceState) -> View {
         let mut bar = row![].spacing(20);
-        for (label, value) in cells(d) {
+        for (label, value, stale) in cells(d) {
             let n = u16::from(value.unwrap_or(0));
-            let ink = if n <= 20 { p.low } else { p.highlight };
+            let ink = if stale {
+                p.muted
+            } else if n <= 20 {
+                p.low
+            } else {
+                p.highlight
+            };
             let mut gauge = row![];
             if n > 0 {
                 gauge = gauge.push(
@@ -190,7 +210,7 @@ impl App {
                     bold(
                         percent(value),
                         21,
-                        if value.is_none() {
+                        if value.is_none() || stale {
                             p.muted
                         } else if n <= 20 {
                             p.low
@@ -199,6 +219,17 @@ impl App {
                         }
                     ),
                     chip(gauge, p.track, 3.).height(5).width(Fill),
+                    txt(
+                        if value.is_none() {
+                            "Нет данных"
+                        } else if stale {
+                            "Сохранено"
+                        } else {
+                            "В сети"
+                        },
+                        11,
+                        p.muted
+                    ),
                 ]
                 .width(Fill)
                 .spacing(5),
@@ -282,8 +313,10 @@ impl App {
         ]
         .spacing(20)
         .width(Fill);
-        if connected(d) {
+        if connected(d) || d.battery.has_levels() {
             content = content.push(self.levels(p, d));
+        }
+        if connected(d) {
             if d.capabilities.anc {
                 let busy = self
                     .pending
@@ -700,7 +733,7 @@ impl App {
         if self.demo && connected(d) {
             let busy = self.pending.blocks(&Action::Level(d.id.clone(), 0, 0));
             let mut bars = row![].spacing(25);
-            for (i, (label, value)) in cells(d).into_iter().enumerate() {
+            for (i, (label, value, _)) in cells(d).into_iter().enumerate() {
                 let value = self
                     .preview
                     .as_ref()

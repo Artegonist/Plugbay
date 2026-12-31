@@ -43,10 +43,44 @@ struct Transition {
     progress: f32,
     motion: Motion,
 }
+struct Components {
+    from: [f32; 4],
+    to: [f32; 4],
+    start: Instant,
+    progress: f32,
+}
+impl Components {
+    fn values(&self) -> [f32; 4] {
+        std::array::from_fn(|i| self.from[i] + (self.to[i] - self.from[i]) * smooth(self.progress))
+    }
+}
+
+fn component_targets(d: &DeviceState) -> [f32; 4] {
+    if d.model.single_cell() || !connected(d) {
+        return [1.; 4];
+    }
+    let b = &d.battery;
+    let active = |state: plugbay_core::ComponentStatus, level: Option<u8>| {
+        f32::from(u8::from(state.active.unwrap_or(level.is_some())))
+    };
+    let case = active(b.status.case, b.case);
+    // Aggregate-only protocols cannot tell the two earbuds apart.
+    if b.left.or(b.right).is_none() && b.device.is_some() {
+        let pair = active(b.status.device, b.device);
+        return [case, case, pair, pair];
+    }
+    [
+        case,
+        case,
+        active(b.status.left, b.left),
+        active(b.status.right, b.right),
+    ]
+}
 
 pub(super) struct Visuals {
     finishes: HashMap<DeviceId, Finish>,
     animation: Option<Transition>,
+    components: HashMap<DeviceId, Components>,
     pub enabled: bool,
     pub software: bool,
     pub drag: Option<Point>,
@@ -59,6 +93,7 @@ impl Default for Visuals {
         Self {
             finishes: HashMap::new(),
             animation: None,
+            components: HashMap::new(),
             enabled: true,
             software: false,
             drag: None,
@@ -88,7 +123,7 @@ fn scale(mm: f32) -> Mat4 {
     Mat4::from_scale(Vec3::splat(2. / mm))
 }
 
-fn transforms(model: Art, phase: f32, angle: f32) -> [[f32; 16]; 4] {
+pub(super) fn transforms(model: Art, phase: f32, angle: f32) -> [[f32; 16]; 4] {
     let orbit = ry(angle);
     let pose = match model {
         Art::Redmi => {
@@ -220,6 +255,7 @@ fn transforms(model: Art, phase: f32, angle: f32) -> [[f32; 16]; 4] {
 impl Visuals {
     pub fn clear_finishes(&mut self) {
         self.finishes.clear();
+        self.components.clear();
     }
     pub fn grab(&mut self, pos: Point) {
         if !self.software
@@ -241,14 +277,20 @@ impl Visuals {
         self.animation = None;
         self.drag = None;
         self.angle = 0.;
+        for c in self.components.values_mut() {
+            c.progress = 1.;
+        }
     }
     pub fn playing(&self) -> bool {
-        self.animation.is_some()
+        self.animation.is_some() || self.components.values().any(|c| c.progress < 1.)
     }
     pub fn live(&self) -> bool {
         self.enabled && !self.software
     }
     pub fn tick(&mut self, at: Instant) {
+        for c in self.components.values_mut() {
+            c.progress = (at.saturating_duration_since(c.start).as_secs_f32() / 0.36).min(1.);
+        }
         if let Some(t) = &mut self.animation {
             t.progress =
                 at.saturating_duration_since(t.start).as_secs_f32() / t.duration.as_secs_f32();
@@ -259,6 +301,43 @@ impl Visuals {
                 self.animation = None;
             }
         }
+    }
+    pub fn telemetry(&mut self, previous: &Snapshot, next: &Snapshot) {
+        self.components
+            .retain(|id, _| next.devices.iter().any(|d| d.id == *id));
+        for d in &next.devices {
+            let to = component_targets(d);
+            if self.components.get(&d.id).is_some_and(|c| c.to == to) {
+                continue;
+            }
+            let from = self
+                .components
+                .get(&d.id)
+                .map(Components::values)
+                .or_else(|| {
+                    previous
+                        .devices
+                        .iter()
+                        .find(|old| old.id == d.id)
+                        .map(component_targets)
+                })
+                .unwrap_or(to);
+            self.components.insert(
+                d.id.clone(),
+                Components {
+                    from,
+                    to,
+                    start: Instant::now(),
+                    progress: if self.live() && from != to { 0. } else { 1. },
+                },
+            );
+        }
+    }
+    fn visibility(&self, d: &DeviceState) -> [f32; 4] {
+        self.components
+            .get(&d.id)
+            .map(Components::values)
+            .unwrap_or_else(|| component_targets(d))
     }
     fn start(&mut self, id: DeviceId, motion: Motion, ms: u64) {
         if self.live() {
@@ -372,15 +451,35 @@ impl Visuals {
             }
         }
         let model = Art::from(d.model);
+        let opacity = self.visibility(d);
+        if self.software && !d.model.single_cell() && opacity != [1.; 4] {
+            let mut parts = row![].spacing(12).align_y(Center);
+            for (label, visible) in [
+                ("Кейс", opacity[0]),
+                ("Левый", opacity[2]),
+                ("Правый", opacity[3]),
+            ] {
+                if visible > 0. {
+                    parts = parts.push(text(label).size(14));
+                }
+            }
+            return container(parts).center_x(Fill).center_y(size).into();
+        }
         #[cfg(feature = "capture")]
         if let Some((frozen_phase, frozen_angle)) = self.capture_pose {
             phase = frozen_phase;
             angle = frozen_angle;
         }
+        let matrices = transforms(model, phase, angle);
         let pose = Pose {
+            id: d.id.clone(),
             model,
             size,
-            matrices: transforms(model, phase, angle),
+            matrices: std::array::from_fn(|i| {
+                (shift(0., -0.16 * (1. - opacity[i]), 0.) * Mat4::from_cols_array(&matrices[i]))
+                    .to_cols_array()
+            }),
+            opacity,
             strap,
             finish,
             interactive: interactive && !self.software,
@@ -396,6 +495,125 @@ impl Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn device(model: Model) -> DeviceState {
+        DeviceState {
+            id: DeviceId("tws".into()),
+            model,
+            name: model.name().into(),
+            connection: Connection::Connected,
+            battery: Default::default(),
+            anc: None,
+            noise_tuning: None,
+            eq: None,
+            bass: None,
+            latency: None,
+            capabilities: Default::default(),
+            last_sync: None,
+        }
+    }
+    fn snapshot(d: DeviceState) -> Snapshot {
+        Snapshot {
+            devices: vec![d],
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn component_visibility_follows_all_four_tws_scenarios() {
+        let mut d = device(Model::HuaweiFreeBuds5i);
+        d.battery.merge(plugbay_core::BatteryInfo {
+            left: Some(82),
+            right: Some(79),
+            case: Some(64),
+            ..Default::default()
+        });
+        assert_eq!(component_targets(&d), [1.; 4]);
+        d.battery.merge(plugbay_core::BatteryInfo {
+            left: Some(81),
+            right: Some(78),
+            ..Default::default()
+        });
+        assert_eq!(component_targets(&d), [0., 0., 1., 1.]);
+        d.battery.merge(plugbay_core::BatteryInfo {
+            right: Some(77),
+            ..Default::default()
+        });
+        assert_eq!(component_targets(&d), [0., 0., 0., 1.]);
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["battery"]["status"]["left"]["active"], false);
+        assert_eq!(json["battery"]["status"]["right"]["active"], true);
+        assert_eq!(json["battery"]["status"]["case"]["stale"], true);
+        assert_eq!((d.battery.left, d.battery.case), (Some(81), Some(64)));
+        d.battery.merge(plugbay_core::BatteryInfo {
+            left: Some(83),
+            right: Some(76),
+            case: Some(63),
+            ..Default::default()
+        });
+        assert_eq!(component_targets(&d), [1.; 4]);
+        // The left bud is independently removed too; a live 0% stays visible.
+        d.battery.merge(plugbay_core::BatteryInfo {
+            left: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(component_targets(&d), [0., 0., 1., 0.]);
+    }
+    #[test]
+    fn telemetry_fades_independently_and_reverses_without_jumping() {
+        let mut d = device(Model::HuaweiFreeBuds5i);
+        d.battery.merge(plugbay_core::BatteryInfo {
+            left: Some(80),
+            right: Some(70),
+            case: Some(60),
+            ..Default::default()
+        });
+        let open = snapshot(d.clone());
+        d.battery.merge(plugbay_core::BatteryInfo {
+            left: Some(80),
+            right: Some(70),
+            ..Default::default()
+        });
+        let closed = snapshot(d.clone());
+        let mut v = Visuals::default();
+        v.telemetry(&open, &closed);
+        let start = v.components[&d.id].start;
+        v.tick(start + Duration::from_millis(180));
+        assert_eq!(v.visibility(&d), [0.5, 0.5, 1., 1.]);
+        v.telemetry(&closed, &closed);
+        assert_eq!(v.components[&d.id].start, start);
+        v.telemetry(&closed, &open);
+        assert_eq!(v.visibility(&d), [0.5, 0.5, 1., 1.]);
+        let start = v.components[&d.id].start;
+        v.tick(start + Duration::from_millis(361));
+        assert_eq!(v.visibility(&d), [1.; 4]);
+        assert!(!v.playing());
+        v.enabled = false;
+        v.telemetry(&open, &closed);
+        assert_eq!(v.visibility(&d), [0., 0., 1., 1.]);
+        assert!(!v.playing());
+    }
+    #[test]
+    fn single_cell_models_keep_their_complete_geometry() {
+        for &(_, model) in Model::CATALOG {
+            if model.single_cell() {
+                let mut d = device(model);
+                d.battery.device = Some(0);
+                d.battery.mark_stale();
+                assert_eq!(component_targets(&d), [1.; 4], "{model:?}");
+            }
+        }
+    }
+    #[test]
+    fn aggregate_only_tws_needs_live_telemetry_to_show_the_pair() {
+        let mut d = device(Model::HuaweiFreeBuds5i);
+        d.battery.merge(plugbay_core::BatteryInfo {
+            device: Some(70),
+            ..Default::default()
+        });
+        assert_eq!(component_targets(&d), [0., 0., 1., 1.]);
+        d.battery.merge(plugbay_core::BatteryInfo::default());
+        assert_eq!(d.battery.device, Some(70));
+        assert_eq!(component_targets(&d), [0.; 4]);
+    }
     #[test]
     fn drag_reset_and_reduced_motion() {
         let id = DeviceId("test".into());

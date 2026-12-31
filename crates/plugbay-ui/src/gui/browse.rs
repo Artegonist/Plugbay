@@ -139,10 +139,17 @@ pub(super) fn battery_level(d: &DeviceState) -> Option<u8> {
         .then(|| {
             d.battery
                 .left
+                .filter(|_| {
+                    !d.battery.status.left.stale && d.battery.status.left.active != Some(false)
+                })
                 .into_iter()
-                .chain(d.battery.right)
+                .chain(d.battery.right.filter(|_| {
+                    !d.battery.status.right.stale && d.battery.status.right.active != Some(false)
+                }))
                 .min()
-                .or(d.battery.device)
+                .or(d.battery.device.filter(|_| {
+                    !d.battery.status.device.stale && d.battery.status.device.active != Some(false)
+                }))
         })
         .flatten()
 }
@@ -262,5 +269,25 @@ mod tests {
         browse.reset_filters();
         assert!(!browse.filtered());
         assert_eq!(browse.sort, Sort::Name);
+    }
+    #[test]
+    fn stale_earbud_does_not_trigger_a_live_low_battery_warning() {
+        let mut d = device(
+            "buds",
+            DeviceModel::HuaweiFreeBuds5i,
+            Connection::Connected,
+            Some(50),
+        );
+        d.battery.merge(BatteryInfo {
+            left: Some(1),
+            right: Some(50),
+            ..Default::default()
+        });
+        d.battery.merge(BatteryInfo {
+            right: Some(49),
+            ..Default::default()
+        });
+        assert_eq!(d.battery.left, Some(1));
+        assert_eq!(battery_level(&d), Some(49));
     }
 }
