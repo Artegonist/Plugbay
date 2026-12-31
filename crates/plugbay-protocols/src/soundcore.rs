@@ -121,6 +121,19 @@ impl Profile {
                 right,
                 case,
                 device,
+                status: plugbay_core::BatteryStatus {
+                    left: plugbay_core::ComponentStatus {
+                        active: Some(left.is_some()),
+                        charging: left.map(|_| b[4] != 0),
+                        stale: false,
+                    },
+                    right: plugbay_core::ComponentStatus {
+                        active: Some(right.is_some()),
+                        charging: right.map(|_| b[5] != 0),
+                        stale: false,
+                    },
+                    ..Default::default()
+                },
             })
         } else {
             check(b.len() >= 2)?;

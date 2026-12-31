@@ -182,14 +182,6 @@ impl DeviceDriver for FreeBuds {
             return match cmd {
                 h::BATTERY => {
                     let mut b = packet.battery()?;
-                    // Docked earbuds on SE 2/3 report zero while the pair retains its level.
-                    if matches!(self.0, Model::HuaweiFreeBudsSe2 | Model::HuaweiFreeBudsSe3) {
-                        b.left = b.left.filter(|n| *n != 0);
-                        b.right = b.right.filter(|n| *n != 0);
-                        if b == BatteryInfo::default() {
-                            return Err(invalid());
-                        }
-                    }
                     if self.0.single_cell() {
                         b = BatteryInfo {
                             device: Some(b.device.or(b.left).ok_or_else(invalid)?),
@@ -418,15 +410,11 @@ mod tests {
                 h::frame(h::BATTERY, &[(1, &[0]), (2, &[0, 0, 255])]).unwrap(),
                 h::frame(h::BATTERY, &[(2, &[255, 0, 87])]).unwrap(),
             ]);
-            assert_eq!(
-                driver
-                    .execute(&mut peer, Command::Battery)
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidData
+            assert!(
+                matches!(driver.execute(&mut peer, Command::Battery), Ok(Report::Battery(b)) if !b.has_levels() && b.status.left.active == Some(false))
             );
             assert!(
-                matches!(driver.execute(&mut peer,Command::Battery),Ok(Report::Battery(b)) if b.device == Some(0) && b.left.is_none())
+                matches!(driver.execute(&mut peer,Command::Battery),Ok(Report::Battery(b)) if b.device == Some(0) && b.left == Some(0))
             );
             assert!(
                 matches!(driver.execute(&mut peer,Command::Battery),Ok(Report::Battery(b)) if b.case == Some(87))

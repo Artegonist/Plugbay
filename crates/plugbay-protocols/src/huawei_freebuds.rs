@@ -1,5 +1,5 @@
 use crate::{Result, check, invalid, percent, xmodem};
-use plugbay_core::{BatteryInfo, NoiseControlMode as Mode};
+use plugbay_core::{BatteryInfo, ComponentStatus, NoiseControlMode as Mode};
 pub const PREFIX: u8 = 0x5a;
 pub const EQ: u16 = 0x2b4a;
 pub const SET_EQ: u16 = 0x2b49;
@@ -44,11 +44,34 @@ impl<'a> Packet<'a> {
             b.device = percent(*n)
         }
         if let Ok([l, r, c]) = self.get(2) {
-            b.left = percent(*l);
-            b.right = percent(*r);
-            b.case = percent(*c)
+            // TLV 3 contains charging flags, not lid/wear state. Firmware
+            // reports a silent cell as zero (or an out-of-range sentinel).
+            // Accept zero when charging, or when the aggregate and all
+            // reported buds are empty. Other separate zeros are ambiguous
+            // without presence data; keep last_known (docs/tws-battery.md).
+            // Other protocols retain their own zero conventions.
+            let charging = self.get(3).ok().filter(|v| v.len() == 3);
+            let empty_pair =
+                b.device == Some(0) && [*l, *r].into_iter().all(|n| !(1..=100).contains(&n));
+            for (i, (raw, level, status)) in [
+                (*l, &mut b.left, &mut b.status.left),
+                (*r, &mut b.right, &mut b.status.right),
+                (*c, &mut b.case, &mut b.status.case),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let charging = charging.map(|v| v[i] != 0);
+                *level = percent(raw)
+                    .filter(|n| *n != 0 || charging == Some(true) || (i < 2 && empty_pair));
+                *status = ComponentStatus {
+                    active: Some(level.is_some()),
+                    charging,
+                    stale: false,
+                };
+            }
         }
-        check(b.device.or(b.left).or(b.right).or(b.case).is_some())?;
+        check(b.has_levels() || matches!(self.get(2), Ok([_, _, _])))?;
         Ok(b)
     }
 }

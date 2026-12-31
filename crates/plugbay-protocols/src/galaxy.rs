@@ -83,6 +83,7 @@ impl DeviceDriver for Galaxy {
                         left,
                         right,
                         case,
+                        ..Default::default()
                     }));
                 }
                 (Command::Anc(_) | Command::ReadAnc, STATUS | MODE) => {

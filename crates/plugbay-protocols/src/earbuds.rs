@@ -8,6 +8,13 @@ use std::{io::ErrorKind, time::Duration};
 
 fn levels(values: [u8; 3], mask: u8) -> Result<Report> {
     let [left, right, case] = values.map(|v| percent(v & mask));
+    let status = |i: usize, level: Option<u8>| plugbay_core::ComponentStatus {
+        active: Some(level.is_some()),
+        charging: (mask == 127)
+            .then(|| values[i] & 128 != 0)
+            .filter(|_| level.is_some()),
+        stale: false,
+    };
     let device = left.into_iter().chain(right).min();
     check(device.or(case).is_some())?;
     Ok(Report::Battery(BatteryInfo {
@@ -15,6 +22,12 @@ fn levels(values: [u8; 3], mask: u8) -> Result<Report> {
         right,
         case,
         device,
+        status: plugbay_core::BatteryStatus {
+            left: status(0, left),
+            right: status(1, right),
+            case: status(2, case),
+            ..Default::default()
+        },
     }))
 }
 fn mode(value: u8) -> Result<Mode> {

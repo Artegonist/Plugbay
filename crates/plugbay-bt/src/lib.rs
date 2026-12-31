@@ -12,8 +12,8 @@ pub use error::TransportError;
 pub use mock::{MockScenario, MockTransport};
 use plugbay_core::Protocol;
 use plugbay_core::{
-    ActivityEvent as Event, Command, Connection, DeviceId, DeviceModel as Model, DeviceState,
-    Report, Snapshot, Store, now,
+    ActivityEvent as Event, BatteryInfo, Command, Connection, DeviceId, DeviceModel as Model,
+    DeviceState, Report, Snapshot, Store, now,
 };
 use plugbay_protocols::drivers::{Buds, FreeBuds, Watch};
 pub use plugbay_protocols::{DeviceDriver, Transport};
@@ -229,6 +229,8 @@ pub struct DeviceManager {
     pub snapshot: Snapshot,
     scan_warning: Option<(&'static str, TransportError)>,
     sessions: HashMap<DeviceId, Session>,
+    last_battery: HashMap<DeviceId, (Model, BatteryInfo)>,
+    battery_cache: Option<plugbay_history::BatteryCache>,
     retries: HashMap<DeviceId, Retry>,
     demo: bool,
     cancellation: Option<Arc<Cancellation>>,
@@ -248,6 +250,8 @@ impl DeviceManager {
             snapshot: Snapshot::default(),
             scan_warning: None,
             sessions: HashMap::new(),
+            last_battery: HashMap::new(),
+            battery_cache: None,
             retries: HashMap::new(),
             demo,
             cancellation: None,
@@ -259,7 +263,11 @@ impl DeviceManager {
         let mut hub = Self::empty(demo);
         #[cfg(feature = "native")]
         if !demo {
-            return Ok(Self::with_adapter(radio::Radio::default()));
+            hub.radio = Some(Box::new(radio::Radio::default()));
+        }
+        if !demo {
+            hub.battery_cache = plugbay_history::BatteryCache::default_path()
+                .map(plugbay_history::BatteryCache::new);
         }
         if demo {
             hub.snapshot.bluetooth = true;
@@ -278,12 +286,27 @@ impl DeviceManager {
         if self.snapshot.devices.iter().any(|d| d.id == id) {
             return;
         }
+        let mut battery = self
+            .last_battery
+            .get(&id)
+            .filter(|(m, _)| *m == model)
+            .map(|(_, b)| b.clone());
+        if battery.is_none()
+            && let Some(cache) = &self.battery_cache
+        {
+            match cache.load(&id, model) {
+                Ok(cached) => battery = cached,
+                Err(error) => self.cache_error(error),
+            }
+        }
+        let mut battery = battery.unwrap_or_default();
+        battery.mark_stale();
         self.snapshot.devices.push(DeviceState {
             id,
             model,
             name: model.name().into(),
             connection: Connection::Nearby,
-            battery: Default::default(),
+            battery,
             anc: None,
             noise_tuning: None,
             eq: None,
@@ -292,6 +315,23 @@ impl DeviceManager {
             capabilities: Default::default(),
             last_sync: None,
         });
+    }
+    fn cache_error(&mut self, error: String) {
+        self.snapshot.log(Event::System {
+            label: format!("Кэш заряда недоступен: {error}"),
+        });
+    }
+    fn remember_battery(&mut self, id: &DeviceId) -> Result<()> {
+        let d = self.device(id)?;
+        let (model, battery) = (d.model, d.battery.clone());
+        self.last_battery
+            .insert(id.clone(), (model, battery.clone()));
+        if let Some(cache) = &self.battery_cache
+            && let Err(error) = cache.save(id, model, &battery)
+        {
+            self.cache_error(error);
+        }
+        Ok(())
     }
     fn device(&mut self, id: &DeviceId) -> Result<&mut DeviceState> {
         self.snapshot
@@ -443,12 +483,14 @@ impl DeviceManager {
         check_attempt()?;
         let d = self.device(id)?;
         d.capabilities = caps;
-        d.battery = battery.clone();
+        d.battery.merge(battery);
+        let battery = d.battery.clone();
         d.connection = Connection::Connected;
         d.last_sync = Some(now());
         d.anc = anc;
         d.noise_tuning = noise_tuning;
         d.eq = eq;
+        self.remember_battery(id)?;
         self.sessions.insert(id.clone(), session);
         self.snapshot.log(Event::Battery {
             id: id.clone(),
@@ -467,9 +509,14 @@ impl DeviceManager {
             return Ok(());
         }
         d.connection = Connection::Disconnected;
+        d.battery.mark_stale();
         d.anc = None;
         d.noise_tuning = None;
         d.eq = None;
+        // Keep the same last_known values across scans, even without a disk cache.
+        let battery = d.battery.clone();
+        let model = d.model;
+        self.last_battery.insert(id.clone(), (model, battery));
         self.snapshot.log(Event::Connection {
             id: id.clone(),
             state: Connection::Disconnected,
@@ -500,10 +547,13 @@ impl DeviceManager {
         d.last_sync = Some(now());
         let event = match report {
             Report::Battery(battery) => {
-                if d.battery == battery {
+                let previous = d.battery.clone();
+                d.battery.merge(battery);
+                if d.battery == previous {
                     return Ok(());
                 }
-                d.battery = battery.clone();
+                let battery = d.battery.clone();
+                self.remember_battery(&id)?;
                 Event::Battery { id, battery }
             }
             Report::Anc(mode) => {
@@ -1013,6 +1063,102 @@ impl Controller {
 mod tests {
     use super::*;
     use plugbay_core::{Equalizer, NoiseControlMode as Mode};
+
+    #[test]
+    fn tws_wire_updates_survive_disconnect_rescan_and_manager_restart() {
+        use plugbay_protocols::huawei_freebuds as h;
+        use std::collections::VecDeque;
+        struct TwsAdapter(Arc<Mutex<VecDeque<[u8; 3]>>>);
+        struct TwsPeer {
+            levels: Arc<Mutex<VecDeque<[u8; 3]>>>,
+            response: Option<Vec<u8>>,
+            peer: MockTransport,
+        }
+        impl adapter::RadioAdapter for TwsAdapter {
+            fn scan(&mut self) -> adapter::Scan {
+                adapter::Scan {
+                    classic: Ok(vec![(DeviceId("tws-test".into()), Model::HuaweiFreeBuds5i)]),
+                    ble: Ok(vec![]),
+                }
+            }
+            fn open(&mut self, _: &DeviceId, model: Model) -> io::Result<Box<dyn Transport>> {
+                Ok(Box::new(TwsPeer {
+                    levels: self.0.clone(),
+                    response: None,
+                    peer: MockTransport::new(model, [82, 79, 64]),
+                }))
+            }
+        }
+        impl Transport for TwsPeer {
+            fn write(&mut self, frame: &[u8]) -> io::Result<()> {
+                if h::parse(frame)?.cmd == h::BATTERY {
+                    let levels = self.levels.lock().unwrap().pop_front().unwrap();
+                    let overall = levels[1];
+                    self.response = Some(h::frame(
+                        h::BATTERY,
+                        &[(1, &[overall]), (2, &levels), (3, &[0; 3])],
+                    )?);
+                    Ok(())
+                } else {
+                    self.peer.write(frame)
+                }
+            }
+            fn read(&mut self) -> io::Result<Vec<u8>> {
+                self.response.take().map_or_else(|| self.peer.read(), Ok)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("battery.sqlite3");
+        let sequence = Arc::new(Mutex::new(VecDeque::from([
+            [82, 79, 64],
+            [81, 78, 0],
+            [0, 77, 0],
+            [0, 76, 0],
+            [83, 75, 63],
+            [0, 74, 0],
+        ])));
+        let id = DeviceId("tws-test".into());
+        let mut hub = DeviceManager::with_adapter(TwsAdapter(sequence.clone()));
+        hub.battery_cache = Some(plugbay_history::BatteryCache::new(path.clone()));
+        hub.apply(Action::Scan).unwrap();
+        hub.apply(Action::Connect(id.clone())).unwrap();
+        for expected in [(81, 78, 64), (81, 77, 64)] {
+            hub.apply(Action::Request(id.clone(), Command::Battery))
+                .unwrap();
+            let b = &hub.device(&id).unwrap().battery;
+            assert_eq!(
+                (b.left.unwrap(), b.right.unwrap(), b.case.unwrap()),
+                expected
+            );
+            assert!(b.status.case.stale);
+        }
+        assert_eq!(
+            hub.device(&id).unwrap().battery.status.left.active,
+            Some(false)
+        );
+        hub.apply(Action::Disconnect(id.clone())).unwrap();
+        hub.apply(Action::Scan).unwrap();
+        assert_eq!(hub.device(&id).unwrap().battery.left, Some(81));
+        hub.apply(Action::Connect(id.clone())).unwrap();
+        let b = &hub.device(&id).unwrap().battery;
+        assert_eq!((b.left, b.right, b.case), (Some(81), Some(76), Some(64)));
+        assert!(b.status.left.stale && !b.status.right.stale);
+        hub.apply(Action::Request(id.clone(), Command::Battery))
+            .unwrap();
+        assert_eq!(hub.device(&id).unwrap().battery.left, Some(83));
+        drop(hub);
+        let mut hub = DeviceManager::with_adapter(TwsAdapter(sequence));
+        hub.battery_cache = Some(plugbay_history::BatteryCache::new(path));
+        hub.apply(Action::Scan).unwrap();
+        let b = &hub.device(&id).unwrap().battery;
+        assert_eq!((b.left, b.right, b.case), (Some(83), Some(75), Some(63)));
+        assert!(b.status.left.stale && b.status.right.stale && b.status.case.stale);
+        hub.apply(Action::Connect(id.clone())).unwrap();
+        let b = &hub.device(&id).unwrap().battery;
+        assert_eq!((b.left, b.right, b.case), (Some(83), Some(74), Some(63)));
+        assert_eq!(b.status.left.active, Some(false));
+        assert_eq!(b.status.right.active, Some(true));
+    }
 
     #[test]
     fn exchange_budget_cancels_on_resume_or_shutdown_before_a_ready_reply() {

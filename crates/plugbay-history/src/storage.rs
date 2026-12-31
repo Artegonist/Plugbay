@@ -82,7 +82,7 @@ pub fn import(source: &Path, archive: &Path) -> Result<Dashboard> {
     save(devices, archive, None)
 }
 
-fn open_archive(archive: &Path, flags: OpenFlags) -> Result<Connection> {
+pub(crate) fn open_archive(archive: &Path, flags: OpenFlags) -> Result<Connection> {
     let writable = flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE);
     let mut options = fs::OpenOptions::new();
     options.read(true).write(writable);
@@ -146,11 +146,7 @@ fn open_archive(archive: &Path, flags: OpenFlags) -> Result<Connection> {
     Ok(db)
 }
 
-pub(crate) fn save(
-    devices: Vec<DeviceHistory>,
-    archive: &Path,
-    window: Option<(i64, i64)>,
-) -> Result<Dashboard> {
+pub(crate) fn create_archive(archive: &Path) -> Result<Connection> {
     let parent = archive
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -168,7 +164,15 @@ pub(crate) fn save(
     {
         return Err(problem(error));
     }
-    let mut db = open_archive(archive, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    open_archive(archive, OpenFlags::SQLITE_OPEN_READ_WRITE)
+}
+
+pub(crate) fn save(
+    devices: Vec<DeviceHistory>,
+    archive: &Path,
+    window: Option<(i64, i64)>,
+) -> Result<Dashboard> {
+    let mut db = create_archive(archive)?;
     let transaction = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(problem)?;

@@ -38,6 +38,7 @@ fn battery(l: u8, r: u8, c: Option<u8>) -> Result<Report> {
         right,
         case,
         device,
+        ..Default::default()
     }))
 }
 fn jbl(t: &mut dyn Transport, tx: &[u8], op: u8) -> Result<Vec<u8>> {

@@ -1,6 +1,6 @@
 //! Nothing / CMF serial frames. EQ opcodes and values depend on the product.
 use crate::{Result, arc, check, invalid, modbus, percent};
-use plugbay_core::{BatteryInfo, Equalizer, NoiseControlMode as Mode};
+use plugbay_core::{BatteryInfo, ComponentStatus, Equalizer, NoiseControlMode as Mode};
 pub const FAMILY: &str = "B172";
 pub const PREFIX: u8 = 0x55;
 pub const SERVICE: u128 = 0xaeac4a03_dff5_498f_843a_34487cf133eb;
@@ -66,15 +66,34 @@ pub fn battery(data: &[u8]) -> Result<BatteryInfo> {
     let mut b = BatteryInfo::default();
     for pair in items.as_chunks::<2>().0 {
         let v = percent(pair[1] & 127);
+        let status = ComponentStatus {
+            active: Some(v.is_some()),
+            charging: v.map(|_| pair[1] & 128 != 0),
+            stale: false,
+        };
         match pair[0] {
             1 => {
                 b.left = v;
-                b.right = v
+                b.right = v;
+                b.status.left = status;
+                b.status.right = status;
             }
-            2 => b.left = v,
-            3 => b.right = v,
-            4 => b.case = v,
-            6 => b.device = v,
+            2 => {
+                b.left = v;
+                b.status.left = status;
+            }
+            3 => {
+                b.right = v;
+                b.status.right = status;
+            }
+            4 => {
+                b.case = v;
+                b.status.case = status;
+            }
+            6 => {
+                b.device = v;
+                b.status.device = status;
+            }
             _ => {}
         }
     }
