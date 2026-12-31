@@ -1,5 +1,5 @@
 //! BMAP: QuietComfort 35 has a noise strength setting; 45/SC switch mode slots.
-use crate::{DeviceDriver, Result, Transport, check, drivers::REPLY_WINDOW, invalid, percent};
+use crate::{DeviceDriver, Result, Transport, check, drivers::Replies, invalid, percent};
 use plugbay_core::{
     BatteryInfo, Command, DeviceCapabilities, DeviceModel, NoiseControlMode as Mode, Report,
 };
@@ -12,8 +12,9 @@ pub struct Bmap {
 }
 fn status(t: &mut dyn Transport, request: &[u8]) -> Result<Vec<u8>> {
     t.write(request)?;
-    for _ in 0..REPLY_WINDOW {
-        let raw = t.read()?;
+    let replies = Replies::new(t);
+    loop {
+        let raw = replies.read(t)?;
         let [block, func, flags, n, p @ ..] = raw.as_slice() else {
             return Err(invalid());
         };
@@ -27,7 +28,6 @@ fn status(t: &mut dyn Transport, request: &[u8]) -> Result<Vec<u8>> {
             _ => continue,
         }
     }
-    Err(ErrorKind::TimedOut.into())
 }
 impl Bmap {
     pub fn open(model: DeviceModel, t: &mut dyn Transport) -> Result<Self> {

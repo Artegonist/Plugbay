@@ -1,6 +1,6 @@
 //! Soundcore: preserve model-specific ANC, wind and transparency settings.
 //! Space One repeats the ambient mode in byte 2; other profiles change byte 0.
-use crate::{DeviceDriver, Result, Transport, check, drivers::REPLY_WINDOW, invalid, percent};
+use crate::{DeviceDriver, Result, Transport, check, drivers::Replies, invalid, percent};
 use plugbay_core::{
     BatteryInfo, Command, DeviceCapabilities, DeviceModel, NoiseControlMode as Mode, Report,
 };
@@ -84,14 +84,14 @@ pub fn encode(m: Mode) -> u8 {
 }
 fn query(t: &mut dyn Transport, cmd: u16) -> Result<Vec<u8>> {
     t.write(&frame(cmd, &[], true)?)?;
-    for _ in 0..REPLY_WINDOW {
-        let p = t.read()?;
+    let replies = Replies::new(t);
+    loop {
+        let p = replies.read(t)?;
         let (id, b) = parse(&p)?;
-        if id == cmd && !b.is_empty() {
+        if p.first() == Some(&9) && id == cmd && !b.is_empty() {
             return Ok(b.to_vec());
         }
     }
-    Err(ErrorKind::TimedOut.into())
 }
 impl Profile {
     pub fn encode_level(&self, percent: u8) -> u8 {
@@ -138,7 +138,7 @@ impl Profile {
         } else {
             query(t, MODE)?
         };
-        check(b.len() == self.width)?;
+        check(b.len() == self.width && (!self.repeat_mode || b.len() >= 3))?;
         mode(b[0])?;
         Ok(b)
     }

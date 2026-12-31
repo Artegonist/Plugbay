@@ -8,10 +8,11 @@ members = [
     "crates/plugbay-ui",
 ]
 default-members = ["crates/plugbay-ui"]
-exclude = ["vendor/block"]
+exclude = ["vendor/btleplug", "vendor/block"]
 resolver = "3"
 
 [patch.crates-io]
+btleplug = { path = "vendor/btleplug" }
 block = { path = "vendor/block" }
 
 [workspace.package]

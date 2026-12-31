@@ -53,6 +53,10 @@ impl<'a> Packet<'a> {
     }
 }
 pub fn parse(a: &[u8]) -> Result<Packet<'_>> {
+    decode(a, None)
+}
+/// Validate every TLV, but only materialize fields for the requested command.
+pub(crate) fn decode(a: &[u8], expected: Option<u16>) -> Result<Packet<'_>> {
     check(
         (8..=4098).contains(&a.len())
             && a[0] == 0x5a
@@ -60,19 +64,20 @@ pub fn parse(a: &[u8]) -> Result<Packet<'_>> {
             && a.len() == 5 + u16::from_be_bytes([a[1], a[2]]) as usize
             && xmodem(a) == 0,
     )?;
+    let cmd = u16::from_be_bytes([a[4], a[5]]);
+    let collect = expected.is_none_or(|id| id == cmd);
     let mut fields = vec![];
     let mut data = &a[6..a.len() - 2];
     while !data.is_empty() {
         check(data.len() >= 2)?;
         let end = 2 + data[1] as usize;
         check(end <= data.len())?;
-        fields.push((data[0], &data[2..end]));
+        if collect {
+            fields.push((data[0], &data[2..end]));
+        }
         data = &data[end..]
     }
-    Ok(Packet {
-        cmd: u16::from_be_bytes([a[4], a[5]]),
-        fields,
-    })
+    Ok(Packet { cmd, fields })
 }
 pub fn mode(n: u8) -> Result<Mode> {
     match n {

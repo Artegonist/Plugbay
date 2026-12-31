@@ -5,7 +5,10 @@ use serde_json::Value;
 use std::{
     env,
     io::{ErrorKind, Read, Result},
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::OwnedFd,
+        unix::{net::UnixStream, process::CommandExt},
+    },
     path::PathBuf,
     process::{Command as Process, Stdio},
     thread,
@@ -69,13 +72,18 @@ fn parse(raw: &[u8]) -> Result<Vec<Headset>> {
         .collect())
 }
 
-fn query(mut cmd: Process, id: Option<&DeviceId>) -> Result<Vec<Headset>> {
+type Remaining<'a> = dyn Fn() -> Result<Duration> + 'a;
+fn query(
+    mut cmd: Process,
+    id: Option<&DeviceId>,
+    remaining: &Remaining<'_>,
+) -> Result<Vec<Headset>> {
     cmd.args(["-b", "-o", "json"]);
     if let Some(id) = id {
         let selector = id.0.strip_prefix("usb:").ok_or(ErrorKind::InvalidInput)?;
         cmd.args(["-d", selector]);
     }
-    let (status, raw) = output(cmd, Duration::from_secs(5))?;
+    let (status, raw) = output(cmd, Duration::from_secs(5), remaining)?;
     decode_output(status.success(), &raw)
 }
 
@@ -89,12 +97,18 @@ fn decode_output(success: bool, raw: &[u8]) -> Result<Vec<Headset>> {
 
 const MAX_OUTPUT: usize = 1024 * 1024;
 
-fn output(mut cmd: Process, timeout: Duration) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+fn output(
+    mut cmd: Process,
+    timeout: Duration,
+    remaining: &Remaining<'_>,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     // A descendant can inherit stdout after HeadsetControl exits. A nonblocking
     // socket keeps both the read deadline and the child on the radio worker.
+    let timeout = timeout.min(remaining()?);
     let (mut reader, writer) = UnixStream::pair()?;
     reader.set_nonblocking(true)?;
     let mut child = cmd
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(OwnedFd::from(writer))
         .stderr(Stdio::null())
@@ -104,6 +118,9 @@ fn output(mut cmd: Process, timeout: Duration) -> Result<(std::process::ExitStat
     let mut raw = Vec::new();
     let mut chunk = [0; 8192];
     let result = loop {
+        if let Err(e) = remaining() {
+            break Err(e);
+        }
         if start.elapsed() >= timeout {
             break Err(ErrorKind::TimedOut.into());
         }
@@ -128,17 +145,33 @@ fn output(mut cmd: Process, timeout: Duration) -> Result<(std::process::ExitStat
     };
     if result.is_err() {
         drop(reader);
-        let _ = child.kill(); // It may already have exited; always reap it.
-        child.wait()?;
+        // The leader is still unreaped: its PID cannot have been reused for a
+        // different group. Also stop helpers that inherited the writer.
+        if let Ok(group) = i32::try_from(child.id())
+            && group > 0
+        {
+            // SAFETY: this is the new process group created above, never our own.
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            // Even SIGKILL need not wake a process stuck in kernel I/O immediately.
+            thread::Builder::new()
+                .name("plugbay-hid-reap".into())
+                .spawn(move || child.wait())?;
+        }
     }
     result
 }
 
-pub fn scan() -> Result<Vec<(DeviceId, String)>> {
+pub fn scan(remaining: &Remaining<'_>) -> Result<Vec<(DeviceId, String)>> {
+    remaining()?;
     let Some(path) = executable() else {
         return Ok(vec![]);
     };
-    Ok(query(Process::new(path), None)?
+    Ok(query(Process::new(path), None, remaining)?
         .into_iter()
         .map(|d| (d.id, d.name))
         .collect())
@@ -149,8 +182,12 @@ impl Transport for Input {
         Err(ErrorKind::Unsupported.into())
     }
     fn read(&mut self) -> Result<Vec<u8>> {
+        self.read_with(&|| Ok(Duration::MAX))
+    }
+    fn read_with(&mut self, remaining: &Remaining<'_>) -> Result<Vec<u8>> {
+        remaining()?;
         let path = executable().ok_or(ErrorKind::NotFound)?;
-        let devices = query(Process::new(path), Some(&self.0))?;
+        let devices = query(Process::new(path), Some(&self.0), remaining)?;
         let device = devices
             .into_iter()
             .find(|d| d.id == self.0)
@@ -181,23 +218,51 @@ impl DeviceDriver for Battery {
 mod tests {
     use super::*;
     #[test]
+    fn inherited_stdout_and_cancellation_cannot_hold_the_worker() {
+        let mut parent = Process::new("/bin/sh");
+        parent.args(["-c", "sleep 10 & exit 0"]);
+        let error = output(parent, Duration::from_millis(100), &|| Ok(Duration::MAX)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        let checks = std::cell::Cell::new(0);
+        let mut child = Process::new("/bin/sleep");
+        child.arg("10");
+        let error = output(child, Duration::from_secs(5), &|| {
+            checks.set(checks.get() + 1);
+            if checks.get() > 2 {
+                Err(ErrorKind::ConnectionAborted.into())
+            } else {
+                Ok(Duration::MAX)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
     fn output_is_bounded_and_child_is_reaped_on_failure() {
         let mut sleeping = Process::new("/bin/sleep");
         sleeping.arg("10");
         assert_eq!(
-            output(sleeping, Duration::from_millis(40))
+            output(sleeping, Duration::from_millis(40), &|| Ok(Duration::MAX))
                 .unwrap_err()
                 .kind(),
             ErrorKind::TimedOut
         );
         let flood = Process::new("/usr/bin/yes");
         assert_eq!(
-            output(flood, Duration::from_secs(5)).unwrap_err().kind(),
+            output(flood, Duration::from_secs(5), &|| Ok(Duration::MAX))
+                .unwrap_err()
+                .kind(),
             ErrorKind::InvalidData
         );
         let mut valid = Process::new("/usr/bin/printf");
         valid.arg("done");
-        assert_eq!(output(valid, Duration::from_secs(2)).unwrap().1, b"done");
+        assert_eq!(
+            output(valid, Duration::from_secs(2), &|| Ok(Duration::MAX))
+                .unwrap()
+                .1,
+            b"done"
+        );
     }
 
     #[test]
@@ -227,7 +292,7 @@ mod tests {
         let mut cmd = Process::new(executable().unwrap());
         cmd.arg("--test-device");
         let id = DeviceId("usb:f00b:a00c".into());
-        let devices = query(cmd, Some(&id)).unwrap();
+        let devices = query(cmd, Some(&id), &|| Ok(Duration::MAX)).unwrap();
         assert_eq!(devices[0].id, id);
         assert_eq!(devices[0].level, Some(42));
     }

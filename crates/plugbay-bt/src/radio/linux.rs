@@ -22,6 +22,9 @@ fn dbus_kind(name: &str) -> ErrorKind {
         | "org.bluez.Error.Rejected" => ErrorKind::ConnectionRefused,
         "org.bluez.Error.NotReady" => ErrorKind::NetworkDown,
         "org.bluez.Error.NotConnected" => ErrorKind::NotConnected,
+        "org.freedesktop.DBus.Error.Disconnected" => ErrorKind::NotConnected,
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+        | "org.freedesktop.DBus.Error.NameHasNoOwner" => ErrorKind::AddrNotAvailable,
         _ => ErrorKind::Other,
     }
 }
@@ -65,21 +68,43 @@ async fn powered_adapter(session: &Session) -> Result<bluer::Adapter> {
             bluez_error(error)
         }
     })?;
-    if !adapter.is_powered().await.map_err(bluez_error)? {
+    let powered = adapter.is_powered().await.map_err(|e| {
+        let error = bluez_error(e);
+        if error.kind() == ErrorKind::NotFound {
+            ErrorKind::AddrNotAvailable.into()
+        } else {
+            error
+        }
+    })?;
+    if !powered {
         return Err(ErrorKind::NetworkDown.into());
     }
     Ok(adapter)
 }
 
-pub(super) fn scan() -> Result<Found> {
-    wait(8, async {
+pub(super) fn scan(remaining: &Remaining<'_>) -> Result<Found> {
+    wait_with(8, remaining, async {
         let session = Session::new().await.map_err(bluez_error)?;
         let adapter = powered_adapter(&session).await?;
         let mut found = vec![];
         for address in adapter.device_addresses().await.map_err(bluez_error)? {
             let d = adapter.device(address).map_err(bluez_error)?;
-            if d.is_paired().await.map_err(bluez_error)?
-                && let Some(name) = d.name().await.map_err(bluez_error)?
+            // A device can disappear between enumeration and the two D-Bus reads.
+            // Skip only that device; propagate adapter and permission failures.
+            let name = match async {
+                if d.is_paired().await? {
+                    d.name().await
+                } else {
+                    Ok(None)
+                }
+            }
+            .await
+            .map_err(bluez_error)
+            {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            if let Some(name) = name
                 && let Some(m) = model(&name)
                 && !m.is_ble()
             {
@@ -94,11 +119,15 @@ struct Serial {
     _profile: Option<(ProfileHandle, Session)>,
     frames: Frames,
 }
-pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
+pub(super) fn open(
+    id: &DeviceId,
+    m: Model,
+    remaining: &Remaining<'_>,
+) -> Result<Box<dyn Transport>> {
     let addr =
         id.0.parse()
             .map_err(|e| io::Error::new(ErrorKind::NotFound, e))?;
-    let (stream, profile) = wait(15, async {
+    let (stream, profile) = wait_with(15, remaining, async {
         let session = Session::new().await.map_err(bluez_error)?;
         let adapter = powered_adapter(&session).await?;
         if let Some(channel) = m.rfcomm_channel() {
@@ -145,10 +174,20 @@ pub(super) fn open(id: &DeviceId, m: Model) -> Result<Box<dyn Transport>> {
 }
 impl Transport for Serial {
     fn write(&mut self, frame: &[u8]) -> Result<()> {
-        wait(5, self.stream.write_all(frame))
+        self.write_with(frame, &unlimited)
+    }
+    fn write_with(&mut self, frame: &[u8], remaining: &Remaining<'_>) -> Result<()> {
+        wait_with(5, remaining, self.stream.write_all(frame))
     }
     fn read(&mut self) -> Result<Vec<u8>> {
-        wait(5, read_serial(&mut self.stream, &mut self.frames))
+        self.read_with(&unlimited)
+    }
+    fn read_with(&mut self, remaining: &Remaining<'_>) -> Result<Vec<u8>> {
+        wait_with(
+            5,
+            remaining,
+            read_serial(&mut self.stream, &mut self.frames),
+        )
     }
 }
 

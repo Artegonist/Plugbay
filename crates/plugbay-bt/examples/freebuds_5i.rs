@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .devices
         .iter()
         .find(|d| d.id == id)
-        .unwrap();
+        .ok_or("FreeBuds 5i no longer present")?;
     println!(
         "FreeBuds 5i: {:?}, ANC: {:?}, EQ: {:?}",
         d.battery, d.anc, d.eq

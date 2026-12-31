@@ -392,7 +392,7 @@ impl MockTransport {
             let seed = rand::random::<w::Key>();
             let mut line = String::from("GETSECRET:");
             for b in seed {
-                write!(line, "{b:02x}").unwrap();
+                write!(line, "{b:02x}").map_err(|_| invalid())?;
             }
             line.push_str(",OK\r\n");
             self.stage = Stage::Pair(seed);
@@ -487,15 +487,32 @@ mod tests {
     use crate::{Link, Session};
     use plugbay_core::{Command, Report};
     use plugbay_protocols::earbuds;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     // Keep the incoming burst separate from the peer's queue of solicited replies.
     struct Burst {
         peer: MockTransport,
         remaining: usize,
+        request: Vec<u8>,
+        drained: Arc<AtomicUsize>,
     }
     impl Transport for Burst {
         fn write(&mut self, data: &[u8]) -> Result<()> {
-            self.peer.write(data)
+            self.peer.write(data)?;
+            // Sony acknowledges every incoming DATA frame. An ACK must not
+            // create another burst, otherwise this fixture would feed itself.
+            if !matches!(
+                self.peer.model.protocol(),
+                Protocol::MdrV1 | Protocol::MdrV2
+            ) || sony::parse(data)?.0 != sony::ACK
+            {
+                self.remaining = 512;
+                self.request = data.to_vec();
+            }
+            Ok(())
         }
         fn read(&mut self) -> Result<Vec<u8>> {
             if self.remaining == 0 {
@@ -504,15 +521,42 @@ mod tests {
             let frame = match self.peer.model.protocol() {
                 Protocol::Huawei(_) => h::frame(0x2b36, &[(1, &[0; 7])])?,
                 Protocol::NtLink(_) => vec![0x55, 0, 3, 0, 0, 0, 0, 0],
-                Protocol::GalaxyStandard | Protocol::GalaxyNew => g::frame(g::MODE, &[1], false)?,
+                // Peer requests and SET acknowledgements are valid packets,
+                // but must not satisfy a state readback.
+                Protocol::GalaxyStandard | Protocol::GalaxyNew => g::frame(g::MODE, &[1], true)?,
                 Protocol::MdrV1 | Protocol::MdrV2 => sony::frame(sony::DATA, 0, &[0x24, 0, 40, 0]),
-                Protocol::Soundcore => sc::frame(sc::MODE, &[1, 0, 0, 0], false)?,
+                Protocol::Soundcore => sc::frame(sc::SET, &[], false)?,
                 Protocol::HeyMelody => earbuds::hey_melody(0x8106, 9, &[0])?,
                 Protocol::Rcsp => earbuds::rcsp(0x80, 0xf4, &[5, 4, 0, 11, 1, 0])?,
-                Protocol::EarFun => earbuds::earfun(0x8315, &[0, 1], true)?,
-                Protocol::Bose => vec![31, 3, 3, 1, 0],
-                Protocol::Jbl => vec![0xaa, 0x91, 7, 0x12, 1, 0, 2, 1, 3, 0],
-                Protocol::Tozo => vec![0, 0x30, 1, 1, 1],
+                Protocol::EarFun => {
+                    let cmd = if self.request.get(7) == Some(&0x15) {
+                        0x8306
+                    } else {
+                        0x8315
+                    };
+                    earbuds::earfun(cmd, &[0, 1], true)?
+                }
+                Protocol::Bose => {
+                    if self.request.starts_with(&[31, 3]) {
+                        vec![2, 2, 3, 1, 40]
+                    } else {
+                        vec![31, 3, 3, 1, 1]
+                    }
+                }
+                Protocol::Jbl => {
+                    if self.request.starts_with(&[0xaa, 0x91]) {
+                        vec![0xaa, 0x25, 13, 1, 0, 0, 40, 40, 0, 20, 0, 0, 0, 0, 0, 0]
+                    } else {
+                        vec![0xaa, 0x91, 7, 0x12, 1, 0, 2, 1, 3, 0]
+                    }
+                }
+                Protocol::Tozo => {
+                    if self.request.starts_with(&[0, 0x30]) {
+                        vec![0, 2, 2, 40, 40, 80]
+                    } else {
+                        vec![0, 0x30, 1, 2, 2]
+                    }
+                }
                 Protocol::Watch => match &self.peer.stage {
                     Stage::Active(key) => w::frame(w::NOTIFIED, &[1], Some(key))?,
                     _ => return self.peer.read(),
@@ -520,24 +564,62 @@ mod tests {
                 Protocol::UsbHid | Protocol::Reserved => unreachable!(),
             };
             self.remaining -= 1;
+            self.drained.fetch_add(1, Ordering::Relaxed);
             Ok(frame)
         }
     }
 
     #[test]
-    fn all_bluetooth_profiles_drain_a_burst_before_the_first_reply() {
+    fn all_bluetooth_profiles_drain_bursts_before_each_readback() {
+        assert_eq!(DeviceModel::CATALOG.len(), 76);
         for &(_, model) in DeviceModel::CATALOG {
+            let drained = Arc::new(AtomicUsize::new(0));
             let link = Link::Native(Box::new(Burst {
                 peer: MockTransport::new(model, [80, 80, 60]),
-                remaining: 64,
+                remaining: 0,
+                request: Vec::new(),
+                drained: drained.clone(),
             }));
-            let report = Session::new(model, link, |_| {}, None)
-                .and_then(|mut session| session.request(Command::Battery, None))
+            let mut session = Session::new(model, link, |_| {}, None)
+                .unwrap_or_else(|e| panic!("{model:?}: {e}"));
+            let before = drained.load(Ordering::Relaxed);
+            let report = session
+                .request(Command::Battery, None)
                 .unwrap_or_else(|e| panic!("{model:?}: {e}"));
             assert!(
                 matches!(report, Report::Battery(b) if b.device == Some(80)),
                 "{model:?}"
             );
+            assert!(drained.load(Ordering::Relaxed) - before >= 512, "{model:?}");
+            for op in [Command::ReadAnc, Command::ReadEq] {
+                if session.driver.capabilities().supports(op) {
+                    let before = drained.load(Ordering::Relaxed);
+                    let report = session
+                        .request(op, None)
+                        .unwrap_or_else(|e| panic!("{model:?}, {op:?}: {e}"));
+                    assert!(
+                        drained.load(Ordering::Relaxed) - before >= 512,
+                        "{model:?}, {op:?}"
+                    );
+                    match (op, report) {
+                        (Command::ReadAnc, Report::Anc(mode)) => assert_eq!(mode, Mode::On),
+                        (Command::ReadAnc, Report::Tuned(tuning)) => {
+                            assert_eq!(tuning.mode(), Mode::On);
+                            assert_eq!(model, DeviceModel::RedmiBuds8Pro);
+                            assert_eq!(tuning, plugbay_core::NoiseTuning::Anc(14));
+                        }
+                        (Command::ReadEq, Report::Eq(preset)) => assert_eq!(
+                            preset,
+                            if model.listening_modes() {
+                                Equalizer::Dirac
+                            } else {
+                                Equalizer::Default
+                            }
+                        ),
+                        result => panic!("{model:?}: {result:?}"),
+                    }
+                }
+            }
         }
     }
 }

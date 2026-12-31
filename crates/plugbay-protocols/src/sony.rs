@@ -1,6 +1,6 @@
 //! Sony MDR v1 and v2 (table 1). Wire references and limitations:
 //! docs/backend.md. Never send v2 requests over a v1 or generic serial service.
-use crate::{DeviceDriver, Result, Transport, check, drivers::REPLY_WINDOW, invalid, percent};
+use crate::{DeviceDriver, Result, Transport, check, drivers::Replies, invalid, percent};
 use plugbay_core::{
     BatteryInfo, Command, DeviceCapabilities, Equalizer, NoiseControlMode as Mode, Report,
 };
@@ -36,7 +36,7 @@ pub fn parse(wire: &[u8]) -> Result<(u8, u8, Vec<u8>)> {
         return Err(invalid());
     };
     check(bytes.len() <= 8206)?;
-    let mut body = Vec::new();
+    let mut body = Vec::with_capacity(bytes.len());
     let mut iter = bytes.iter().copied();
     while let Some(b) = iter.next() {
         body.push(match b {
@@ -51,11 +51,14 @@ pub fn parse(wire: &[u8]) -> Result<(u8, u8, Vec<u8>)> {
         });
     }
     let crc = body.pop().ok_or_else(invalid)?;
-    check(body.len() >= 6 && crc == sum(&body))?;
-    let declared = u32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
-    check(body[1] <= 1 && declared == body.len() - 6 && declared <= 4096)?;
-    check(matches!((body[0], declared), (ACK, 0) | (DATA, 1..)))?;
-    Ok((body[0], body[1], body.split_off(6)))
+    let [kind, seq, a, b, c, d, ..] = body[..] else {
+        return Err(invalid());
+    };
+    let declared = u32::from_be_bytes([a, b, c, d]) as usize;
+    check(seq <= 1 && declared == body.len() - 6 && declared <= 4096 && crc == sum(&body))?;
+    check(matches!((kind, declared), (ACK, 0) | (DATA, 1..)))?;
+    body.drain(..6);
+    Ok((kind, seq, body))
 }
 
 #[derive(Default)]
@@ -120,15 +123,16 @@ impl Xm5 {
         let next = self.seq ^ 1;
         t.write(&frame(DATA, self.seq, request))?;
         let mut result = expected.is_none().then(Vec::new);
-        for _ in 0..REPLY_WINDOW {
-            let (kind, seq, p) = parse(&t.read()?)?;
+        let replies = Replies::new(t);
+        loop {
+            let (kind, seq, p) = parse(&replies.read(t)?)?;
             if kind == ACK {
                 if seq == next {
                     self.seq = seq;
                 }
             } else {
                 t.write(&frame(ACK, seq ^ 1, &[]))?;
-                if Some(p[0]) == expected && p.get(1) == request.get(1) {
+                if p.first().copied() == expected && p.get(1) == request.get(1) {
                     result = Some(p)
                 }
             }
@@ -138,7 +142,6 @@ impl Xm5 {
                 return Ok(payload);
             }
         }
-        Err(ErrorKind::TimedOut.into())
     }
 }
 impl DeviceDriver for Xm5 {

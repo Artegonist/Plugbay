@@ -8,15 +8,53 @@ use plugbay_core::{
 };
 use std::io;
 
-/// Allow a burst of 64 unsolicited frames, an optional ACK and the reply.
-/// This caps work on a noisy link; the transport's shared deadline still applies.
-/// Send each request once, outside the read loop.
-pub const REPLY_WINDOW: usize = 64 + 2;
+use std::time::{Duration, Instant};
+
+/// Preserved for third-party transports. This is no longer a frame limit.
+#[deprecated(note = "use the exchange deadline instead of counting notifications")]
+pub const REPLY_WINDOW: usize = 66;
+
+/// The host supplies the exchange deadline, including any preceding writes.
+/// Standalone drivers also need a finite budget for an always-ready transport.
+pub(crate) struct Replies(Instant);
+impl Replies {
+    pub(crate) fn new(link: &dyn Transport) -> Self {
+        Self(
+            link.deadline()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(15)),
+        )
+    }
+    pub(crate) fn read(&self, link: &mut dyn Transport) -> Result<Vec<u8>> {
+        let remaining = || {
+            self.0
+                .checked_duration_since(Instant::now())
+                .filter(|time| !time.is_zero())
+                .ok_or_else(|| io::ErrorKind::TimedOut.into())
+        };
+        remaining()?;
+        let packet = link.read_with(&remaining)?;
+        remaining()?;
+        Ok(packet)
+    }
+}
 
 /// One connected link. Implementations bound reads and return one complete frame.
 pub trait Transport {
     fn write(&mut self, frame: &[u8]) -> Result<()>;
     fn read(&mut self) -> Result<Vec<u8>>;
+    /// Native transports can shorten an OS wait to the remaining exchange budget.
+    /// Check again while waiting: the caller can cancel without closing the handle.
+    fn read_with(&mut self, remaining: &dyn Fn() -> Result<Duration>) -> Result<Vec<u8>> {
+        remaining()?;
+        self.read()
+    }
+    fn write_with(&mut self, frame: &[u8], remaining: &dyn Fn() -> Result<Duration>) -> Result<()> {
+        remaining()?;
+        self.write(frame)
+    }
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
     /// Allow a hardware setting to settle on the worker. Simulated peers settle immediately.
     fn settle(&mut self, delay: std::time::Duration) {
         std::thread::sleep(delay);
@@ -134,9 +172,10 @@ impl DeviceDriver for FreeBuds {
             link.write(&h::frame(h::SET_EQ, &[(1, &[huawei_eq(self.0, preset)?])])?)?;
         }
         link.write(&h::frame(cmd, fields)?)?;
-        for _ in 0..REPLY_WINDOW {
-            let raw = link.read()?;
-            let packet = h::parse(&raw)?;
+        let replies = Replies::new(link);
+        loop {
+            let raw = replies.read(link)?;
+            let packet = h::decode(&raw, Some(cmd))?;
             if packet.cmd != cmd {
                 continue;
             }
@@ -173,7 +212,6 @@ impl DeviceDriver for FreeBuds {
                 }
             };
         }
-        Err(io::ErrorKind::TimedOut.into())
     }
 }
 
@@ -241,10 +279,15 @@ impl DeviceDriver for Buds {
             _ => return Err(unsupported()),
         };
         self.send(link, cmd, &[])?;
-        for _ in 0..REPLY_WINDOW {
-            let raw = link.read()?;
+        let replies = Replies::new(link);
+        loop {
+            let raw = replies.read(link)?;
             // Unsolicited 0x0300 notifications have no CRC. Never accept them as replies.
             if raw.starts_with(&[0x55, 0, 3]) {
+                let [_, _, _, _, _, lo, hi, _, data @ ..] = raw.as_slice() else {
+                    return Err(invalid());
+                };
+                check(data.len() == usize::from(u16::from_le_bytes([*lo, *hi])))?;
                 continue;
             }
             let (opcode, seq, data) = c::Profile::Modbus.parse(&raw)?;
@@ -259,7 +302,6 @@ impl DeviceDriver for Buds {
                 )),
             };
         }
-        Err(io::ErrorKind::TimedOut.into())
     }
 }
 
@@ -274,8 +316,13 @@ fn request(
     expected: u32,
 ) -> Result<Vec<u8>> {
     link.write(&w::frame(op, data, key)?)?;
-    for _ in 0..REPLY_WINDOW {
-        let (code, data) = w::parse(&link.read()?, key)?;
+    let replies = if op == w::PHONE && link.deadline().is_none() {
+        Replies(Instant::now() + Duration::from_secs(60))
+    } else {
+        Replies::new(link)
+    };
+    loop {
+        let (code, data) = w::parse(&replies.read(link)?, key)?;
         if code == 0xffffa061 {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
@@ -286,7 +333,6 @@ fn request(
             return Ok(data);
         }
     }
-    Err(io::ErrorKind::TimedOut.into())
 }
 impl Watch {
     /// Explicit, user-initiated pairing. No authentication data is published to the store.
@@ -402,7 +448,7 @@ mod tests {
         assert!(
             matches!(driver.execute(&mut peer, Command::Battery), Ok(Report::Battery(b)) if b.device == Some(85))
         );
-        peer.replies.extend(vec![push.clone(); 64]);
+        peer.replies.extend(vec![push.clone(); 512]);
         peer.replies.push_back(h::frame(h::SET, &[]).unwrap());
         peer.replies
             .push_back(h::frame(h::ANC, &[(1, &[0, 2])]).unwrap());
@@ -412,7 +458,7 @@ mod tests {
                 .unwrap(),
             Report::Anc(Mode::Transparency)
         );
-        peer.replies.extend(vec![push; 64]);
+        peer.replies.extend(vec![push; 512]);
         peer.replies.push_back(h::frame(h::SET_EQ, &[]).unwrap());
         peer.replies
             .push_back(h::frame(h::EQ, &[(2, &[2])]).unwrap());
@@ -431,10 +477,32 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_packets_exhaust_the_request_not_the_decoder() {
-        let mut peer = Script {
-            replies: vec![h::frame(h::PUSH, &[]).unwrap(); REPLY_WINDOW + 1].into(),
-            ..Script::default()
+    fn a_noisy_link_uses_the_original_deadline_and_never_replays_the_request() {
+        struct Noise {
+            reads: usize,
+            writes: usize,
+            deadline: Instant,
+        }
+        impl Transport for Noise {
+            fn write(&mut self, _: &[u8]) -> Result<()> {
+                self.writes += 1;
+                Ok(())
+            }
+            fn read(&mut self) -> Result<Vec<u8>> {
+                self.reads += 1;
+                if self.reads == 256 {
+                    std::thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
+                }
+                h::frame(h::PUSH, &[])
+            }
+            fn deadline(&self) -> Option<Instant> {
+                Some(self.deadline)
+            }
+        }
+        let mut peer = Noise {
+            reads: 0,
+            writes: 0,
+            deadline: Instant::now() + Duration::from_millis(50),
         };
         let mut driver = FreeBuds(Model::HuaweiFreeBudsPro3);
         assert_eq!(
@@ -444,12 +512,10 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
-        assert_eq!(peer.replies.len(), 1);
-        peer.replies
-            .push_back(h::frame(h::BATTERY, &[(1, &[45])]).unwrap());
-        assert!(
-            matches!(driver.execute(&mut peer,Command::Battery),Ok(Report::Battery(b)) if b.device == Some(45))
-        );
+        assert_eq!(peer.writes, 1);
+        assert!(Instant::now() >= peer.deadline);
+        assert!(peer.reads <= 256);
+        let mut peer = Script::default();
         peer.replies.push_back(vec![0x5a, 0, 1]);
         assert_eq!(
             driver
@@ -457,21 +523,6 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidData
-        );
-        peer.replies = vec![vec![0x55, 0, 3]; REPLY_WINDOW].into();
-        assert_eq!(
-            Buds::default()
-                .execute(&mut peer, Command::Battery)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::TimedOut
-        );
-        peer.replies = vec![w::frame(w::PAIR, &[], None).unwrap(); REPLY_WINDOW].into();
-        assert_eq!(
-            request(&mut peer, None, w::PAIR, &[], w::PROOF)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::TimedOut
         );
     }
 

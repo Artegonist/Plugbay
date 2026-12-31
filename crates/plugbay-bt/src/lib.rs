@@ -4,6 +4,8 @@ mod error;
 #[cfg(feature = "native")]
 mod hid;
 mod mock;
+mod power;
+use power::SuspendTime;
 #[cfg(feature = "native")]
 mod radio;
 pub use error::TransportError;
@@ -22,6 +24,7 @@ use std::{
     io,
     sync::{
         Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
     time::{Duration, Instant},
@@ -49,43 +52,62 @@ impl Link {
         }
     }
 }
-/// A request may consume several notifications. The deadline is shared across
-/// all reads and writes; an in-flight OS call retains its own shorter timeout.
-struct Exchange<'a> {
-    link: &'a mut dyn Transport,
+/// Keep the budget separate from the mutable link so native waits can re-check it.
+struct Budget<'a> {
     deadline: Instant,
     attempt: Option<&'a Cancellation>,
+    suspend: SuspendTime,
+}
+impl Budget<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.remaining_at(Instant::now(), SuspendTime::sample())
+    }
+    fn remaining_at(&self, now: Instant, current: SuspendTime) -> io::Result<Duration> {
+        Cancellation::check(self.attempt)?;
+        if self.suspend.resumed(current) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        self.deadline
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+            .ok_or(io::ErrorKind::TimedOut.into())
+    }
+}
+struct Exchange<'a> {
+    link: &'a mut dyn Transport,
+    budget: Budget<'a>,
 }
 impl<'a> Exchange<'a> {
     fn new(link: &'a mut dyn Transport, attempt: Option<&'a Cancellation>, seconds: u64) -> Self {
         Self {
             link,
-            attempt,
-            deadline: Instant::now() + Duration::from_secs(seconds),
+            budget: Budget {
+                deadline: Instant::now() + Duration::from_secs(seconds),
+                attempt,
+                suspend: SuspendTime::sample(),
+            },
         }
-    }
-    fn check(&self) -> io::Result<()> {
-        Cancellation::check(self.attempt)?;
-        if Instant::now() >= self.deadline {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        Ok(())
     }
 }
 impl Transport for Exchange<'_> {
+    fn deadline(&self) -> Option<Instant> {
+        Some(self.budget.deadline)
+    }
     fn write(&mut self, frame: &[u8]) -> io::Result<()> {
-        self.check()?;
-        self.link.write(frame)?;
-        self.check()
+        let budget = &self.budget;
+        self.link.write_with(frame, &|| budget.remaining())?;
+        budget.remaining().map(drop)
     }
     fn read(&mut self) -> io::Result<Vec<u8>> {
-        self.check()?;
-        let reply = self.link.read()?;
-        self.check()?;
+        let budget = &self.budget;
+        let reply = self.link.read_with(&|| budget.remaining())?;
+        budget.remaining()?;
         Ok(reply)
     }
     fn settle(&mut self, delay: Duration) {
-        self.link.settle(delay);
+        if let Ok(remaining) = self.budget.remaining() {
+            self.link.settle(delay.min(remaining));
+        }
     }
 }
 
@@ -93,6 +115,7 @@ struct Session {
     link: Link,
     driver: Box<dyn DeviceDriver>,
     usb: bool,
+    suspend: SuspendTime,
 }
 impl Session {
     fn new(
@@ -149,10 +172,12 @@ impl Session {
             }
             _ => return Err(io::ErrorKind::Unsupported.into()),
         };
+        let suspend = exchange.budget.suspend;
         Ok(Self {
             link,
             driver,
             usb: model == Model::UsbHeadset,
+            suspend,
         })
     }
     fn request(&mut self, op: Command, attempt: Option<&Cancellation>) -> Result<Report> {
@@ -160,6 +185,11 @@ impl Session {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let mut exchange = Exchange::new(self.link.transport(), attempt, 15);
+        // A multi-device Refresh can span suspend between two wire operations.
+        // USB sessions survive sleep, but an in-flight HID query must still stop.
+        if !self.usb {
+            exchange.budget.suspend = self.suspend;
+        }
         self.driver.execute(&mut exchange, op).map_err(|e| {
             if self.usb {
                 TransportError::Usb(e)
@@ -202,6 +232,7 @@ pub struct DeviceManager {
     retries: HashMap<DeviceId, Retry>,
     demo: bool,
     cancellation: Option<Arc<Cancellation>>,
+    suspend: SuspendTime,
     radio: Option<Box<dyn adapter::RadioAdapter>>,
 }
 impl DeviceManager {
@@ -220,6 +251,7 @@ impl DeviceManager {
             retries: HashMap::new(),
             demo,
             cancellation: None,
+            suspend: SuspendTime::sample(),
             radio: None,
         }
     }
@@ -603,7 +635,37 @@ impl DeviceManager {
         self.apply_with_progress(action, |_| {})
     }
 
+    fn reset_after_sleep(&mut self, current: SuspendTime) -> bool {
+        if self.demo || !self.suspend.resumed(current) {
+            return false;
+        }
+        self.suspend = current;
+        let stale: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| !s.usb)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &stale {
+            let _ = self.disconnect(id);
+        }
+        self.retries.clear();
+        if let Some(radio) = &mut self.radio {
+            radio.reset();
+        }
+        if !stale.is_empty() {
+            self.snapshot.log(Event::System {
+                label: "После сна подключите Bluetooth-устройства заново".into(),
+            });
+        }
+        !stale.is_empty()
+    }
+
     fn apply_with_progress(&mut self, action: Action, publish: impl Fn(&Snapshot)) -> Result<()> {
+        self.reset_after_sleep(SuspendTime::sample());
+        if let Some(radio) = &mut self.radio {
+            radio.set_cancellation(self.cancellation.as_ref().map(|a| a.cancelled.clone()));
+        }
         let previous_error = self.snapshot.error.take();
         let polling = matches!(action, Action::Refresh);
         let connecting = match &action {
@@ -611,6 +673,7 @@ impl DeviceManager {
             _ => None,
         };
         let result = self.execute(action, &publish);
+        self.reset_after_sleep(SuspendTime::sample());
         if let Err(error) = &result {
             let label = error.message();
             if let Some(id) = connecting {
@@ -749,28 +812,35 @@ impl DeviceManager {
 pub type Completion = tokio::sync::oneshot::Receiver<Result<()>>;
 #[derive(Default)]
 struct Cancellation {
-    cancelled: Mutex<bool>,
+    cancelled: Arc<AtomicBool>,
+    gate: Mutex<()>,
     wake: Condvar,
 }
 impl Cancellation {
     fn cancel(&self) {
-        *self.cancelled.lock().unwrap() = true;
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.cancelled.store(true, Ordering::Release);
         self.wake.notify_all();
     }
     fn wait(&self, delay: Duration) {
         let _wait = self
             .wake
-            .wait_timeout_while(self.cancelled.lock().unwrap(), delay, |c| !*c)
-            .unwrap();
+            .wait_timeout_while(
+                self.gate.lock().unwrap_or_else(|e| e.into_inner()),
+                delay,
+                |_| !self.cancelled.load(Ordering::Acquire),
+            )
+            .unwrap_or_else(|e| e.into_inner());
     }
     fn check(attempt: Option<&Self>) -> io::Result<()> {
-        if attempt.is_some_and(|a| *a.cancelled.lock().unwrap()) {
+        if attempt.is_some_and(|a| a.cancelled.load(Ordering::Acquire)) {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
         Ok(())
     }
 }
 struct Work {
+    submitted: SuspendTime,
     action: Action,
     done: tokio::sync::oneshot::Sender<Result<()>>,
     attempt: Option<Arc<Cancellation>>,
@@ -817,58 +887,97 @@ impl Controller {
             closing: closing.clone(),
             attempts: HashMap::new(),
         });
-        std::thread::spawn(move || {
-            let work = || -> Result<()> {
-                let runtime = runtime_needed
-                    .then(tokio::runtime::Runtime::new)
-                    .transpose()?;
-                let _guard = runtime.as_ref().map(|rt| rt.enter());
-                let mut manager = factory()?;
-                let publish = |snapshot: &Snapshot| {
-                    // Clone and release the old snapshot outside the watch write lock.
-                    let mut next = snapshot.clone();
+        let worker = std::thread::Builder::new()
+            .name("plugbay-radio".into())
+            .spawn(move || {
+                let work = || -> Result<()> {
+                    let runtime = runtime_needed
+                        .then(tokio::runtime::Runtime::new)
+                        .transpose()?;
+                    let _guard = runtime.as_ref().map(|rt| rt.enter());
+                    let mut manager = factory()?;
+                    let publish = |snapshot: &Snapshot| {
+                        // Clone and release the old snapshot outside the watch write lock.
+                        let mut next = snapshot.clone();
+                        output.update(|s| {
+                            std::mem::swap(s, &mut next);
+                            true
+                        });
+                    };
+                    publish(&manager.snapshot);
+                    loop {
+                        let Work {
+                            submitted,
+                            action,
+                            done,
+                            attempt,
+                        } = if !manager.demo && manager.sessions.values().any(|s| !s.usb) {
+                            match rx.recv_timeout(Duration::from_secs(2)) {
+                                Ok(work) => work,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    if manager.reset_after_sleep(SuspendTime::sample()) {
+                                        publish(&manager.snapshot);
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let Ok(work) = rx.recv() else { break };
+                            work
+                        };
+                        if Cancellation::check(Some(&closing)).is_err() {
+                            break;
+                        }
+                        let now = SuspendTime::sample();
+                        if !manager.demo
+                            && submitted.resumed(now)
+                            && matches!(
+                                action,
+                                Action::Connect(_)
+                                    | Action::Request(..)
+                                    | Action::Scan
+                                    | Action::Refresh
+                            )
+                        {
+                            manager.reset_after_sleep(now);
+                            publish(&manager.snapshot);
+                            let _ = done.send(Err(io::ErrorKind::ConnectionAborted.into()));
+                            continue;
+                        }
+                        // Connect has its own supersession signal. Other commands share
+                        // the controller lifetime, including multi-device Refresh.
+                        manager.cancellation = Some(attempt.unwrap_or_else(|| closing.clone()));
+                        // The last publication includes the action's diagnostic, if any.
+                        let result = manager.apply_with_progress(action, publish);
+                        manager.cancellation = None;
+                        let _ = done.send(result);
+                    }
+                    Ok(())
+                };
+                if let Err(error) = work() {
                     output.update(|s| {
-                        std::mem::swap(s, &mut next);
+                        let label = format!("Ошибка запуска транспорта: {}", error.message());
+                        s.log(Event::System {
+                            label: label.clone(),
+                        });
+                        s.error = Some(label);
                         true
                     });
-                };
-                publish(&manager.snapshot);
-                for Work {
-                    action,
-                    done,
-                    attempt,
-                } in rx
-                {
-                    if Cancellation::check(Some(&closing)).is_err() {
-                        break;
-                    }
-                    // Connect has its own supersession signal. Other commands share
-                    // the controller lifetime, including multi-device Refresh.
-                    manager.cancellation = Some(attempt.unwrap_or_else(|| closing.clone()));
-                    // The last publication includes the action's diagnostic, if any.
-                    let result = manager.apply_with_progress(action, publish);
-                    manager.cancellation = None;
-                    let _ = done.send(result);
                 }
-                Ok(())
-            };
-            if let Err(error) = work() {
-                output.update(|s| {
-                    let label = format!("Ошибка запуска транспорта: {}", error.message());
-                    s.log(Event::System {
-                        label: label.clone(),
-                    });
-                    s.error = Some(label);
-                    true
-                });
-            }
-        });
+            });
+        if let Err(error) = worker {
+            store.update(|snapshot| {
+                snapshot.error = Some(format!("Не удалось запустить поток транспорта: {error}"));
+                true
+            });
+        }
         Self { store, queue }
     }
     /// Resolves only after the final snapshot (including failures) was published.
     pub fn send(&self, action: Action) -> io::Result<Completion> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.queue.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
         let (target, attempt) = match &action {
             Action::Connect(id) => (Some(id.clone()), Some(Arc::new(Cancellation::default()))),
             Action::Disconnect(id) => (Some(id.clone()), None),
@@ -877,6 +986,7 @@ impl Controller {
         queue
             .sender
             .try_send(Work {
+                submitted: SuspendTime::sample(),
                 action,
                 done: tx,
                 attempt: attempt.clone(),
@@ -903,6 +1013,69 @@ impl Controller {
 mod tests {
     use super::*;
     use plugbay_core::{Equalizer, NoiseControlMode as Mode};
+
+    #[test]
+    fn exchange_budget_cancels_on_resume_or_shutdown_before_a_ready_reply() {
+        let cancellation = Cancellation::default();
+        let now = Instant::now();
+        let budget = Budget {
+            deadline: now + Duration::from_secs(15),
+            attempt: Some(&cancellation),
+            suspend: SuspendTime::synthetic(1),
+        };
+        assert_eq!(
+            budget.remaining_at(now, SuspendTime::synthetic(1)).unwrap(),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            budget
+                .remaining_at(now, SuspendTime::synthetic(301))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            budget
+                .remaining_at(now + Duration::from_secs(15), SuspendTime::synthetic(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        cancellation.cancel();
+        assert_eq!(
+            budget
+                .remaining_at(now, SuspendTime::synthetic(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[test]
+    fn resume_drops_only_bluetooth_once_and_never_replays_a_command() {
+        let mut hub = DeviceManager::empty(false);
+        let model = Model::HuaweiFreeBuds5i;
+        for usb in [false, true] {
+            let id = DeviceId(if usb { "usb" } else { "bt" }.into());
+            hub.register(id.clone(), if usb { Model::UsbHeadset } else { model });
+            hub.device(&id).unwrap().connection = Connection::Connected;
+            let link = Link::Virtual(MockTransport::new(model, [50; 3]));
+            let mut session = Session::new(model, link, |_| {}, None).unwrap();
+            session.usb = usb;
+            hub.sessions.insert(id, session);
+        }
+        hub.suspend = SuspendTime::synthetic(1);
+        assert!(!hub.reset_after_sleep(SuspendTime::synthetic(1)));
+        assert!(hub.reset_after_sleep(SuspendTime::synthetic(301)));
+        assert!(!hub.reset_after_sleep(SuspendTime::synthetic(301)));
+        assert_eq!(hub.sessions.len(), 1);
+        assert!(hub.sessions.contains_key(&DeviceId("usb".into())));
+        assert_eq!(
+            hub.device(&DeviceId("bt".into())).unwrap().connection,
+            Connection::Disconnected
+        );
+        assert_eq!(hub.snapshot.activity.len(), 2);
+    }
 
     #[test]
     fn repeated_poll_failures_keep_one_safe_event_and_stable_code() {

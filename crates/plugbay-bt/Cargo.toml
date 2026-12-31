@@ -10,6 +10,7 @@ default = ["native"]
 native = ["dep:serde_json", "dep:btleplug", "dep:uuid", "dep:futures", "dep:bluer", "dep:bluez-async", "dep:objc2-io-bluetooth", "dep:objc2", "dep:objc2-foundation"]
 
 [dependencies]
+libc = "0.2"
 plugbay-core.workspace = true
 plugbay-protocols = { path = "../plugbay-protocols" }
 tokio.workspace = true

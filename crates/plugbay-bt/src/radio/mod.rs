@@ -15,6 +15,10 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind, Result},
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use uuid::Uuid;
@@ -62,13 +66,49 @@ fn ble_error(error: btleplug::Error) -> io::Error {
 }
 
 fn wait<T>(seconds: u64, work: impl Future<Output = Result<T>>) -> Result<T> {
-    tokio::runtime::Handle::try_current()
-        .map_err(io::Error::other)?
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(seconds), work)
+    wait_with(seconds, &unlimited, work)
+}
+
+type Remaining<'a> = dyn Fn() -> Result<Duration> + 'a;
+fn unlimited() -> Result<Duration> {
+    Ok(Duration::MAX)
+}
+
+async fn interruptible<T>(
+    remaining: &Remaining<'_>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    remaining()?;
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => {
+                remaining()?;
+                return result;
+            },
+            _ = tokio::time::sleep(Duration::from_millis(25)) => { remaining()?; }
+        }
+    }
+}
+
+fn wait_with<T>(
+    seconds: u64,
+    remaining: &Remaining<'_>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let limit = Duration::from_secs(seconds).min(remaining()?);
+    let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+    if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        // A single-thread executor cannot drive timers while blocked here.
+        return Err(ErrorKind::Unsupported.into());
+    }
+    tokio::task::block_in_place(|| {
+        runtime.block_on(async {
+            tokio::time::timeout(limit, interruptible(remaining, work))
                 .await
                 .map_err(|error| io::Error::new(ErrorKind::TimedOut, error))?
         })
+    })
 }
 // The cleanup has a separate deadline: dropping the future for a timed out
 // start_scan does not stop discovery in the OS.
@@ -76,16 +116,20 @@ async fn scan_window(
     start: impl Future<Output = Result<()>>,
     stop: impl Future<Output = Result<()>>,
     limit: Duration,
+    remaining: &Remaining<'_>,
 ) -> Result<()> {
-    let result = tokio::time::timeout(limit, async {
-        start.await?;
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        Ok(())
-    })
+    remaining()?;
+    let result = tokio::time::timeout(
+        limit,
+        interruptible(remaining, async {
+            start.await?;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Ok(())
+        }),
+    )
     .await;
-    if let Ok(Err(error)) = result {
-        return Err(error);
-    }
+    // A failed start may already have changed OS state. Always try to stop it,
+    // while preserving the start/cancellation error over a cleanup error.
     let stopped = tokio::time::timeout(Duration::from_secs(3), stop).await;
     result.map_err(|e| io::Error::new(ErrorKind::TimedOut, e))??;
     stopped.map_err(|e| io::Error::new(ErrorKind::TimedOut, e))?
@@ -119,6 +163,7 @@ async fn read_serial(
 
 #[derive(Default)]
 pub(super) struct Radio {
+    cancel: Option<Arc<AtomicBool>>,
     // CoreBluetooth peripherals hold only a weak reference to their manager.
     adapter: Option<Adapter>,
     peripherals: HashMap<DeviceId, (Model, Peripheral)>,
@@ -126,19 +171,47 @@ pub(super) struct Radio {
 impl Radio {
     async fn powered_adapter(&self) -> Result<&Adapter> {
         let adapter = self.adapter.as_ref().ok_or(ErrorKind::AddrNotAvailable)?;
-        if adapter.adapter_state().await.map_err(ble_error)? == CentralState::PoweredOff {
-            return Err(ErrorKind::NetworkDown.into());
+        let state = adapter.adapter_state().await.map_err(|e| {
+            let error = ble_error(e);
+            if error.kind() == ErrorKind::NotFound {
+                ErrorKind::AddrNotAvailable.into()
+            } else {
+                error
+            }
+        })?;
+        match state {
+            CentralState::PoweredOn => Ok(adapter),
+            CentralState::PoweredOff => Err(ErrorKind::NetworkDown.into()),
+            CentralState::Unknown => Err(ErrorKind::AddrNotAvailable.into()),
         }
-        Ok(adapter)
+    }
+}
+fn operation(signal: Option<Arc<AtomicBool>>) -> impl Fn() -> Result<Duration> {
+    let start = crate::SuspendTime::sample();
+    move || {
+        if signal.as_ref().is_some_and(|v| v.load(Ordering::Acquire))
+            || start.resumed(crate::SuspendTime::sample())
+        {
+            return Err(ErrorKind::ConnectionAborted.into());
+        }
+        unlimited()
     }
 }
 impl RadioAdapter for Radio {
+    fn set_cancellation(&mut self, cancel: Option<Arc<AtomicBool>>) {
+        self.cancel = cancel;
+    }
+    fn reset(&mut self) {
+        self.peripherals.clear();
+        self.adapter = None;
+    }
     fn usb(&mut self) -> Result<Vec<(DeviceId, String)>> {
-        crate::hid::scan()
+        crate::hid::scan(&operation(self.cancel.clone()))
     }
     fn scan(&mut self) -> Scan {
-        let classic = classic::scan();
-        let ble = wait(4, async {
+        let remaining = operation(self.cancel.clone());
+        let classic = classic::scan(&remaining);
+        let ble = wait_with(4, &remaining, async {
             if self.adapter.is_none() {
                 self.adapter = Manager::new()
                     .await
@@ -163,12 +236,17 @@ impl RadioAdapter for Radio {
                     },
                     async { adapter.stop_scan().await.map_err(ble_error) },
                     Duration::from_secs(7),
+                    &remaining,
                 ),
             )?;
-            wait(4, async {
+            wait_with(4, &remaining, async {
                 let mut found = HashMap::new();
                 for peer in adapter.peripherals().await.map_err(ble_error)? {
-                    if let Some(props) = peer.properties().await.map_err(ble_error)?
+                    let properties = match peer.properties().await.map_err(ble_error) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        result => result?,
+                    };
+                    if let Some(props) = properties
                         && let Some(kind) = props.local_name.as_deref().and_then(model)
                         && kind.is_ble()
                     {
@@ -183,22 +261,78 @@ impl RadioAdapter for Radio {
                     .collect())
             })
         });
+        if matches!(&ble, Err(e) if matches!(e.kind(), ErrorKind::NetworkDown | ErrorKind::AddrNotAvailable))
+        {
+            self.reset();
+        }
         Scan { classic, ble }
     }
     fn open(&mut self, id: &DeviceId, model: Model) -> Result<Box<dyn Transport>> {
         if model == Model::UsbHeadset {
             return Ok(Box::new(crate::hid::Input(id.clone())));
         }
+        let remaining = operation(self.cancel.clone());
         if model.is_ble() {
             let (_, peer) = self
                 .peripherals
                 .get(id)
                 .filter(|(kind, _)| *kind == model)
                 .ok_or(io::ErrorKind::NotFound)?;
-            wait(3, self.powered_adapter())?;
-            return Ok(Box::new(Ble::open(peer.clone(), model)?));
+            wait_with(3, &remaining, self.powered_adapter())?;
+            return Ok(Box::new(Ble::open(peer.clone(), model, &remaining)?));
         }
-        classic::open(id, model)
+        classic::open(id, model, &remaining)
+    }
+}
+
+// CoreBluetooth's broadcast stream is short and hides lag errors. Keep polling
+// it during writes and between user requests. Never splice past a known gap.
+struct Notifications {
+    queue: tokio::sync::mpsc::Receiver<ValueNotification>,
+    lost: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Notifications {
+    fn start(
+        mut events: Pin<Box<dyn Stream<Item = ValueNotification> + Send>>,
+        rx: Uuid,
+        watch: bool,
+    ) -> Self {
+        let (tx, queue) = tokio::sync::mpsc::channel(2048);
+        let lost = Arc::new(AtomicBool::new(false));
+        let overflow = lost.clone();
+        let task = tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                if event.uuid != rx && !(watch && event.uuid == Uuid::from_u128(w::SHELL_RX)) {
+                    continue;
+                }
+                // An ATT characteristic value is at most 512 bytes.
+                if event.value.len() > 512 || tx.try_send(event).is_err() {
+                    overflow.store(true, Ordering::Release);
+                    return;
+                }
+            }
+            // Includes a closed native stream and btleplug's lag termination.
+            // Do not accept queued frames after learning that the link is lost.
+            overflow.store(true, Ordering::Release);
+        });
+        Self { queue, lost, task }
+    }
+    fn check(&self) -> Result<()> {
+        if self.lost.load(Ordering::Acquire) {
+            return Err(ErrorKind::ConnectionReset.into());
+        }
+        Ok(())
+    }
+    async fn next(&mut self) -> Result<ValueNotification> {
+        let event = self.queue.recv().await;
+        self.check()?;
+        event.ok_or(ErrorKind::UnexpectedEof.into())
+    }
+}
+impl Drop for Notifications {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -207,13 +341,13 @@ struct Ble {
     shell: Option<Characteristic>,
     rx: Uuid,
     command: Characteristic,
-    events: Pin<Box<dyn Stream<Item = ValueNotification> + Send>>,
+    events: Notifications,
     frames: Option<Frames>,
     reading_shell: bool,
     pairing: bool,
 }
 impl Ble {
-    fn open(peer: Peripheral, model: Model) -> Result<Self> {
+    fn open(peer: Peripheral, model: Model, remaining: &Remaining<'_>) -> Result<Self> {
         let watch = model == Model::CmfWatch2Pro;
         let (service, tx, rx) = if watch {
             (w::SERVICE, w::TX, w::RX)
@@ -221,7 +355,7 @@ impl Ble {
             let svc = plugbay_protocols::gatt::service(model)?;
             (svc.uuid, svc.tx, svc.rx)
         };
-        let result = wait(15, async {
+        let result = wait_with(15, remaining, async {
             peer.connect().await.map_err(ble_error)?;
             peer.discover_services().await.map_err(ble_error)?;
             let get = |id| {
@@ -234,7 +368,11 @@ impl Ble {
                     })
                     .ok_or_else(|| ble_error(btleplug::Error::NoSuchCharacteristic))
             };
-            let events = peer.notifications().await.map_err(ble_error)?;
+            let events = Notifications::start(
+                peer.notifications().await.map_err(ble_error)?,
+                Uuid::from_u128(rx),
+                watch,
+            );
             for id in watch.then_some(w::SHELL_RX).into_iter().chain([rx]) {
                 peer.subscribe(&get(id)?).await.map_err(ble_error)?;
             }
@@ -257,6 +395,10 @@ impl Ble {
 }
 impl Transport for Ble {
     fn write(&mut self, frame: &[u8]) -> Result<()> {
+        self.write_with(frame, &unlimited)
+    }
+    fn write_with(&mut self, frame: &[u8], remaining: &Remaining<'_>) -> Result<()> {
+        self.events.check()?;
         self.reading_shell = self.shell.is_some() && frame == w::SHELL;
         self.pairing = self.shell.is_some() && frame.get(9..11) == Some(&[0x80, 0x49]);
         let c = if self.reading_shell {
@@ -272,25 +414,26 @@ impl Transport for Ble {
         } else {
             WriteType::WithoutResponse
         };
-        wait(5, async {
+        wait_with(5, remaining, async {
             self.peer.write(c, frame, kind).await.map_err(ble_error)
         })
     }
     fn read(&mut self) -> Result<Vec<u8>> {
-        wait(if self.pairing { 60 } else { 5 }, async {
+        self.read_with(&unlimited)
+    }
+    fn read_with(&mut self, remaining: &Remaining<'_>) -> Result<Vec<u8>> {
+        wait_with(if self.pairing { 60 } else { 5 }, remaining, async {
             let mut shell = Vec::new();
             loop {
+                self.events.check()?;
                 if !self.reading_shell
                     && let Some(frames) = &mut self.frames
                     && let Some(frame) = frames.take()?
                 {
                     return Ok(frame);
                 }
-                let v = self
-                    .events
-                    .next()
-                    .await
-                    .ok_or(io::ErrorKind::UnexpectedEof)?;
+                remaining()?;
+                let v = self.events.next().await?;
                 if self.reading_shell && v.uuid == Uuid::from_u128(w::SHELL_RX) {
                     append_shell(&mut shell, &v.value)?;
                     if shell.trim_ascii_end().ends_with(b"ERROR") {
@@ -326,6 +469,156 @@ mod tests {
     use crate::TransportError;
 
     #[tokio::test]
+    async fn sync_wait_rejects_single_thread_executor_without_panicking() {
+        assert_eq!(
+            wait(1, async { Ok(()) }).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn sync_wait_can_be_called_from_a_multithread_runtime() {
+        wait(1, async {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ble_drains_while_idle_preserves_order_and_flags_actual_overflow() {
+        let rx = Uuid::from_u128(w::RX);
+        let burst = |n: u32| {
+            Box::pin(
+                futures::stream::iter((0..n).map(move |i| ValueNotification {
+                    uuid: rx,
+                    value: i.to_be_bytes().to_vec(),
+                }))
+                .chain(futures::stream::pending()),
+            )
+        };
+        let mut events = Notifications::start(burst(1024), rx, true);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while events.queue.len() != 1024 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for i in 0u32..1024 {
+            assert_eq!(events.next().await.unwrap().value, i.to_be_bytes());
+        }
+        let mut full = Notifications::start(burst(4096), rx, false);
+        (&mut full.task).await.unwrap();
+        assert_eq!(
+            full.next().await.unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+    }
+
+    #[tokio::test]
+    async fn ended_native_notifications_invalidate_already_buffered_frames() {
+        let rx = Uuid::from_u128(w::RX);
+        let mut events = Notifications::start(
+            Box::pin(futures::stream::iter([ValueNotification {
+                uuid: rx,
+                value: vec![1, 2, 3],
+            }])),
+            rx,
+            false,
+        );
+        (&mut events.task).await.unwrap();
+        assert_eq!(
+            events.next().await.unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_or_simultaneously_ready_native_work_cannot_escape_cancellation() {
+        struct Pending(Arc<AtomicBool>);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let remaining = operation(Some(cancelled.clone()));
+        let guard = Pending(dropped.clone());
+        let result = interruptible(&remaining, async {
+            let _guard = guard;
+            cancelled.store(true, Ordering::Release);
+            std::future::pending::<Result<()>>().await
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+        assert!(dropped.load(Ordering::Acquire));
+        cancelled.store(false, Ordering::Release);
+        let result = interruptible(&remaining, async {
+            cancelled.store(true, Ordering::Release);
+            Ok(())
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test]
+    async fn failed_scan_start_still_cleans_up_and_preserves_the_original_error() {
+        let mut stops = 0;
+        let result = scan_window(
+            async { Err(ErrorKind::PermissionDenied.into()) },
+            async {
+                stops += 1;
+                Err(ErrorKind::NetworkDown.into())
+            },
+            Duration::from_secs(1),
+            &unlimited,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(stops, 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_pending_scan_still_runs_cleanup_once() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let remaining = operation(Some(signal.clone()));
+        let mut stops = 0;
+        let result = scan_window(
+            async {
+                signal.store(true, Ordering::Release);
+                std::future::pending().await
+            },
+            async {
+                stops += 1;
+                Ok(())
+            },
+            Duration::from_secs(1),
+            &remaining,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+        assert_eq!(stops, 1);
+    }
+
+    #[test]
+    fn last_native_read_uses_only_the_remaining_exchange_budget() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let work = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(())
+        };
+        let error = wait_with(5, &|| Ok(Duration::from_millis(5)), work).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
     async fn discovery_timeout_stops_scan_exactly_once() {
         let mut stops = 0;
         let result = scan_window(
@@ -335,6 +628,7 @@ mod tests {
                 Ok(())
             },
             Duration::from_millis(1),
+            &unlimited,
         )
         .await;
         assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);

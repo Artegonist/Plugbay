@@ -12,6 +12,10 @@ pub struct Scan {
 }
 
 pub trait RadioAdapter {
+    /// The worker is the sole owner. New operations replace the previous signal.
+    fn set_cancellation(&mut self, _cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+    }
+    fn reset(&mut self) {}
     fn scan(&mut self) -> Scan;
     /// Optional USB HID discovery. Its failure must not hide Bluetooth peers.
     fn usb(&mut self) -> Result<Vec<(DeviceId, String)>> {
@@ -124,6 +128,7 @@ pub struct Frames {
     bytes: Vec<u8>,
     offset: usize,
     proof_crc: Option<[u8; 4]>,
+    searched: usize,
 }
 impl Frames {
     pub fn new(model: Model) -> Self {
@@ -132,6 +137,7 @@ impl Frames {
             bytes: Vec::new(),
             offset: 0,
             proof_crc: None,
+            searched: 0,
         }
     }
     /// Append a fragment without allowing an unbounded pending frame.
@@ -154,6 +160,7 @@ impl Frames {
         self.bytes.clear();
         self.offset = 0;
         self.proof_crc = None;
+        self.searched = 0;
     }
     pub fn take(&mut self) -> Result<Option<Vec<u8>>> {
         let pending = &self.bytes[self.offset..];
@@ -167,9 +174,15 @@ impl Frames {
             self.proof_crc = None;
         }
         let pending = &self.bytes[self.offset..];
-        let size = match frame_size(self.model.protocol(), pending) {
+        let protocol = self.model.protocol();
+        let size = match frame_size(protocol, pending, self.searched) {
             Ok(Some(size)) if pending.len() >= size => size,
-            Ok(_) => return Ok(None),
+            Ok(_) => {
+                if matches!(protocol, Protocol::MdrV1 | Protocol::MdrV2) {
+                    self.searched = pending.len();
+                }
+                return Ok(None);
+            }
             Err(error) => {
                 // No reliable frame boundary remains. Do not retry the same bad header forever.
                 self.clear();
@@ -177,6 +190,7 @@ impl Frames {
             }
         };
         let frame = pending[..size].to_vec();
+        self.searched = 0;
         if self.model.protocol() == Protocol::Watch && size == 59 {
             self.proof_crc = plugbay_protocols::cmf_watch::omitted_proof_crc(&frame);
         }
@@ -190,10 +204,16 @@ impl Frames {
 }
 
 // The transport owns buffering; the length calculation never reads beyond a header.
-fn frame_size(protocol: Protocol, b: &[u8]) -> Result<Option<usize>> {
+fn frame_size(protocol: Protocol, b: &[u8], searched: usize) -> Result<Option<usize>> {
     if matches!(protocol, Protocol::MdrV1 | Protocol::MdrV2) {
         check(b.is_empty() || b[0] == 0x3e)?;
-        if let Some(end) = b.iter().position(|&v| v == 0x3c) {
+        if let Some(pos) = b
+            .get(searched..)
+            .ok_or_else(plugbay_protocols::invalid)?
+            .iter()
+            .position(|&v| v == 0x3c)
+        {
+            let end = searched + pos;
             check(end <= 8207)?;
             return Ok(Some(end + 1));
         }
@@ -264,7 +284,7 @@ fn frame_size(protocol: Protocol, b: &[u8]) -> Result<Option<usize>> {
             check(!checksum || b[6] == 0)?;
             usize::from(u16::from_le_bytes([b[5], b[6]])) + if checksum { 10 } else { 8 }
         }
-        _ => unreachable!(),
+        _ => return Err(std::io::ErrorKind::Unsupported.into()),
     };
     check((head..=4123).contains(&size))?;
     Ok(Some(size))
@@ -391,7 +411,7 @@ mod tests {
         for length in 0..=u16::MAX {
             let [high, low] = length.to_be_bytes();
             let header = [0x5a, high, low, 0, 1, 8];
-            let size = frame_size(Model::HuaweiFreeBuds5i.protocol(), &header);
+            let size = frame_size(Model::HuaweiFreeBuds5i.protocol(), &header, 0);
             if (3..=4093).contains(&length) {
                 assert_eq!(size.unwrap(), Some(usize::from(length) + 5));
             } else {

@@ -62,6 +62,11 @@ impl TransportError {
                 io::ErrorKind::TimedOut => "usb.timeout",
                 io::ErrorKind::PermissionDenied => "usb.permission_denied",
                 io::ErrorKind::InvalidData => "usb.invalid_data",
+                io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::UnexpectedEof => "usb.disconnected",
                 _ => "usb.io",
             },
             Self::Other(_) => "bt.io",
@@ -89,6 +94,11 @@ impl TransportError {
                 io::ErrorKind::NotFound => "USB-гарнитура не найдена. Повторите поиск",
                 io::ErrorKind::TimedOut => "HeadsetControl не ответил за 5 секунд",
                 io::ErrorKind::PermissionDenied => "Нет доступа к USB-гарнитуре",
+                io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::UnexpectedEof => "Чтение USB-гарнитуры прервано",
                 _ => "Не удалось прочитать данные USB через HeadsetControl",
             },
             Self::Other(_) => "Ошибка Bluetooth. Проверьте адаптер и системную службу Bluetooth",

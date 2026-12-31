@@ -109,7 +109,7 @@ pub fn parse(raw: &[u8], key: Option<&Key>) -> Result<(u32, Vec<u8>)> {
     };
     check(body.len() >= 4)?;
     let (data, crc) = body.split_at(body.len() - 4);
-    check(crc32fast::hash(data).to_le_bytes() == crc)?;
+    check(data.len() <= 4096 && crc32fast::hash(data).to_le_bytes() == crc)?;
     Ok((op, data.to_vec()))
 }
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! JBL excelpoint and TOZO B610 use separate, message-oriented GATT services.
-use crate::{DeviceDriver, Result, Transport, check, drivers::REPLY_WINDOW, invalid, percent};
+use crate::{DeviceDriver, Result, Transport, check, drivers::Replies, invalid, percent};
 use plugbay_core::{
     BatteryInfo, Command, DeviceCapabilities, DeviceModel, NoiseControlMode as Mode, Protocol,
     Report,
@@ -42,8 +42,9 @@ fn battery(l: u8, r: u8, c: Option<u8>) -> Result<Report> {
 }
 fn jbl(t: &mut dyn Transport, tx: &[u8], op: u8) -> Result<Vec<u8>> {
     t.write(tx)?;
-    for _ in 0..REPLY_WINDOW {
-        let raw = t.read()?;
+    let replies = Replies::new(t);
+    loop {
+        let raw = replies.read(t)?;
         // The name notification can be truncated by the ATT MTU.
         if raw.get(..2) != Some(&tx[..2]) {
             continue;
@@ -56,12 +57,12 @@ fn jbl(t: &mut dyn Transport, tx: &[u8], op: u8) -> Result<Vec<u8>> {
             return Ok(p.to_vec());
         }
     }
-    Err(ErrorKind::TimedOut.into())
 }
 fn tozo(t: &mut dyn Transport, tx: &[u8]) -> Result<Vec<u8>> {
     t.write(tx)?;
-    for _ in 0..REPLY_WINDOW {
-        let raw = t.read()?;
+    let replies = Replies::new(t);
+    loop {
+        let raw = replies.read(t)?;
         let [_, _, n, p @ .., checksum] = raw.as_slice() else {
             return Err(invalid());
         };
@@ -72,7 +73,6 @@ fn tozo(t: &mut dyn Transport, tx: &[u8]) -> Result<Vec<u8>> {
             return Ok(p.to_vec());
         }
     }
-    Err(ErrorKind::TimedOut.into())
 }
 pub struct Headphones(Protocol);
 impl Headphones {
