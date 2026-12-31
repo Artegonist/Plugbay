@@ -1,5 +1,7 @@
 //! Samsung SPP (Buds+ and later). Header size counts ID, payload and CRC.
-use crate::{DeviceDriver, Result, Transport, check, invalid, percent, xmodem};
+use crate::{
+    DeviceDriver, Result, Transport, check, drivers::REPLY_WINDOW, invalid, percent, xmodem,
+};
 use plugbay_core::{
     BatteryInfo, Command, DeviceCapabilities, DeviceModel, NoiseControlMode as Mode, Report,
 };
@@ -65,7 +67,7 @@ impl DeviceDriver for Galaxy {
         } else {
             link.write(&frame(MANAGER, &[1, 1, 34], true)?)?;
         }
-        for _ in 0..12 {
+        for _ in 0..REPLY_WINDOW {
             let packet = link.read()?;
             let (cmd, p) = parse(&packet)?;
             match (op, cmd) {

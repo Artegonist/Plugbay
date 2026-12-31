@@ -1,5 +1,5 @@
 //! Three unrelated RFCOMM protocols. Only the battery and mode reports are shared.
-use crate::{DeviceDriver, Result, Transport, check, invalid, percent};
+use crate::{DeviceDriver, Result, Transport, check, drivers::REPLY_WINDOW, invalid, percent};
 use plugbay_core::{
     BatteryInfo, Command, DeviceCapabilities, DeviceModel, NoiseControlMode as Mode, NoiseTuning,
     Protocol, Report,
@@ -106,7 +106,7 @@ impl Earbuds {
             _ => return Err(ErrorKind::Unsupported.into()),
         };
         link.write(&request)?;
-        for _ in 0..12 {
+        for _ in 0..REPLY_WINDOW {
             let raw = link.read()?;
             let (status, body) = match (self.protocol, raw.as_slice()) {
                 (Protocol::HeyMelody, [0xaa, len, 0, 0, lo, hi, seq, n, 0, bytes @ ..]) => {

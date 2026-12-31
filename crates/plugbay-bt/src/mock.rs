@@ -480,3 +480,64 @@ impl Transport for MockTransport {
             .ok_or(io::ErrorKind::WouldBlock.into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Link, Session};
+    use plugbay_core::{Command, Report};
+    use plugbay_protocols::earbuds;
+
+    // Keep the incoming burst separate from the peer's queue of solicited replies.
+    struct Burst {
+        peer: MockTransport,
+        remaining: usize,
+    }
+    impl Transport for Burst {
+        fn write(&mut self, data: &[u8]) -> Result<()> {
+            self.peer.write(data)
+        }
+        fn read(&mut self) -> Result<Vec<u8>> {
+            if self.remaining == 0 {
+                return self.peer.read();
+            }
+            let frame = match self.peer.model.protocol() {
+                Protocol::Huawei(_) => h::frame(0x2b36, &[(1, &[0; 7])])?,
+                Protocol::NtLink(_) => vec![0x55, 0, 3, 0, 0, 0, 0, 0],
+                Protocol::GalaxyStandard | Protocol::GalaxyNew => g::frame(g::MODE, &[1], false)?,
+                Protocol::MdrV1 | Protocol::MdrV2 => sony::frame(sony::DATA, 0, &[0x24, 0, 40, 0]),
+                Protocol::Soundcore => sc::frame(sc::MODE, &[1, 0, 0, 0], false)?,
+                Protocol::HeyMelody => earbuds::hey_melody(0x8106, 9, &[0])?,
+                Protocol::Rcsp => earbuds::rcsp(0x80, 0xf4, &[5, 4, 0, 11, 1, 0])?,
+                Protocol::EarFun => earbuds::earfun(0x8315, &[0, 1], true)?,
+                Protocol::Bose => vec![31, 3, 3, 1, 0],
+                Protocol::Jbl => vec![0xaa, 0x91, 7, 0x12, 1, 0, 2, 1, 3, 0],
+                Protocol::Tozo => vec![0, 0x30, 1, 1, 1],
+                Protocol::Watch => match &self.peer.stage {
+                    Stage::Active(key) => w::frame(w::NOTIFIED, &[1], Some(key))?,
+                    _ => return self.peer.read(),
+                },
+                Protocol::UsbHid | Protocol::Reserved => unreachable!(),
+            };
+            self.remaining -= 1;
+            Ok(frame)
+        }
+    }
+
+    #[test]
+    fn all_bluetooth_profiles_drain_a_burst_before_the_first_reply() {
+        for &(_, model) in DeviceModel::CATALOG {
+            let link = Link::Native(Box::new(Burst {
+                peer: MockTransport::new(model, [80, 80, 60]),
+                remaining: 64,
+            }));
+            let report = Session::new(model, link, |_| {}, None)
+                .and_then(|mut session| session.request(Command::Battery, None))
+                .unwrap_or_else(|e| panic!("{model:?}: {e}"));
+            assert!(
+                matches!(report, Report::Battery(b) if b.device == Some(80)),
+                "{model:?}"
+            );
+        }
+    }
+}

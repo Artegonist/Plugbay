@@ -1,5 +1,5 @@
 //! JBL excelpoint and TOZO B610 use separate, message-oriented GATT services.
-use crate::{DeviceDriver, Result, Transport, check, invalid, percent};
+use crate::{DeviceDriver, Result, Transport, check, drivers::REPLY_WINDOW, invalid, percent};
 use plugbay_core::{
     BatteryInfo, Command, DeviceCapabilities, DeviceModel, NoiseControlMode as Mode, Protocol,
     Report,
@@ -42,7 +42,7 @@ fn battery(l: u8, r: u8, c: Option<u8>) -> Result<Report> {
 }
 fn jbl(t: &mut dyn Transport, tx: &[u8], op: u8) -> Result<Vec<u8>> {
     t.write(tx)?;
-    for _ in 0..12 {
+    for _ in 0..REPLY_WINDOW {
         let raw = t.read()?;
         // The name notification can be truncated by the ATT MTU.
         if raw.get(..2) != Some(&tx[..2]) {
@@ -60,7 +60,7 @@ fn jbl(t: &mut dyn Transport, tx: &[u8], op: u8) -> Result<Vec<u8>> {
 }
 fn tozo(t: &mut dyn Transport, tx: &[u8]) -> Result<Vec<u8>> {
     t.write(tx)?;
-    for _ in 0..12 {
+    for _ in 0..REPLY_WINDOW {
         let raw = t.read()?;
         let [_, _, n, p @ .., checksum] = raw.as_slice() else {
             return Err(invalid());

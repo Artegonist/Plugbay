@@ -8,6 +8,11 @@ use plugbay_core::{
 };
 use std::io;
 
+/// Allow a burst of 64 unsolicited frames, an optional ACK and the reply.
+/// This caps work on a noisy link; the transport's shared deadline still applies.
+/// Send each request once, outside the read loop.
+pub const REPLY_WINDOW: usize = 64 + 2;
+
 /// One connected link. Implementations bound reads and return one complete frame.
 pub trait Transport {
     fn write(&mut self, frame: &[u8]) -> Result<()>;
@@ -129,7 +134,7 @@ impl DeviceDriver for FreeBuds {
             link.write(&h::frame(h::SET_EQ, &[(1, &[huawei_eq(self.0, preset)?])])?)?;
         }
         link.write(&h::frame(cmd, fields)?)?;
-        for _ in 0..12 {
+        for _ in 0..REPLY_WINDOW {
             let raw = link.read()?;
             let packet = h::parse(&raw)?;
             if packet.cmd != cmd {
@@ -236,7 +241,7 @@ impl DeviceDriver for Buds {
             _ => return Err(unsupported()),
         };
         self.send(link, cmd, &[])?;
-        for _ in 0..12 {
+        for _ in 0..REPLY_WINDOW {
             let raw = link.read()?;
             // Unsolicited 0x0300 notifications have no CRC. Never accept them as replies.
             if raw.starts_with(&[0x55, 0, 3]) {
@@ -269,7 +274,7 @@ fn request(
     expected: u32,
 ) -> Result<Vec<u8>> {
     link.write(&w::frame(op, data, key)?)?;
-    for _ in 0..8 {
+    for _ in 0..REPLY_WINDOW {
         let (code, data) = w::parse(&link.read()?, key)?;
         if code == 0xffffa061 {
             return Err(io::Error::new(
@@ -384,12 +389,54 @@ mod tests {
     }
 
     #[test]
+    fn freebuds_5i_drains_notifications_without_replaying_commands() {
+        let mut driver = FreeBuds(Model::HuaweiFreeBuds5i);
+        let mut peer = Script::default();
+        // 17-byte 0x2b36 frames and battery notifications arrived between 5i polls.
+        let push = h::frame(0x2b36, &[(1, &[0; 7])]).unwrap();
+        peer.replies.extend(vec![push.clone(); 12]);
+        peer.replies
+            .push_back(h::frame(h::BATTERY_NOTIFY, &[(1, &[45])]).unwrap());
+        peer.replies
+            .push_back(h::frame(h::BATTERY, &[(1, &[85])]).unwrap());
+        assert!(
+            matches!(driver.execute(&mut peer, Command::Battery), Ok(Report::Battery(b)) if b.device == Some(85))
+        );
+        peer.replies.extend(vec![push.clone(); 64]);
+        peer.replies.push_back(h::frame(h::SET, &[]).unwrap());
+        peer.replies
+            .push_back(h::frame(h::ANC, &[(1, &[0, 2])]).unwrap());
+        assert_eq!(
+            driver
+                .execute(&mut peer, Command::Anc(Mode::Transparency))
+                .unwrap(),
+            Report::Anc(Mode::Transparency)
+        );
+        peer.replies.extend(vec![push; 64]);
+        peer.replies.push_back(h::frame(h::SET_EQ, &[]).unwrap());
+        peer.replies
+            .push_back(h::frame(h::EQ, &[(2, &[2])]).unwrap());
+        assert_eq!(
+            driver
+                .execute(&mut peer, Command::Eq(Equalizer::Bass))
+                .unwrap(),
+            Report::Eq(Equalizer::Bass)
+        );
+        let sent: Vec<_> = peer
+            .writes
+            .iter()
+            .map(|raw| h::parse(raw).unwrap().cmd)
+            .collect();
+        assert_eq!(sent, [h::BATTERY, h::SET, h::ANC, h::SET_EQ, h::EQ]);
+    }
+
+    #[test]
     fn unrelated_packets_exhaust_the_request_not_the_decoder() {
         let mut peer = Script {
-            replies: vec![h::frame(h::PUSH, &[]).unwrap(); 12].into(),
+            replies: vec![h::frame(h::PUSH, &[]).unwrap(); REPLY_WINDOW + 1].into(),
             ..Script::default()
         };
-        let mut driver = FreeBuds(Model::HuaweiFreeBuds5i);
+        let mut driver = FreeBuds(Model::HuaweiFreeBudsPro3);
         assert_eq!(
             driver
                 .execute(&mut peer, Command::Battery)
@@ -397,10 +444,9 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
-        peer.replies.extend([
-            h::frame(h::PUSH, &[]).unwrap(),
-            h::frame(h::BATTERY, &[(1, &[45])]).unwrap(),
-        ]);
+        assert_eq!(peer.replies.len(), 1);
+        peer.replies
+            .push_back(h::frame(h::BATTERY, &[(1, &[45])]).unwrap());
         assert!(
             matches!(driver.execute(&mut peer,Command::Battery),Ok(Report::Battery(b)) if b.device == Some(45))
         );
@@ -412,7 +458,7 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
-        peer.replies = vec![vec![0x55, 0, 3]; 12].into();
+        peer.replies = vec![vec![0x55, 0, 3]; REPLY_WINDOW].into();
         assert_eq!(
             Buds::default()
                 .execute(&mut peer, Command::Battery)
@@ -420,7 +466,7 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
-        peer.replies = vec![w::frame(w::PAIR, &[], None).unwrap(); 8].into();
+        peer.replies = vec![w::frame(w::PAIR, &[], None).unwrap(); REPLY_WINDOW].into();
         assert_eq!(
             request(&mut peer, None, w::PAIR, &[], w::PROOF)
                 .unwrap_err()

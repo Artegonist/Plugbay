@@ -1,6 +1,6 @@
 //! Sony MDR v1 and v2 (table 1). Wire references and limitations:
 //! docs/backend.md. Never send v2 requests over a v1 or generic serial service.
-use crate::{DeviceDriver, Result, Transport, check, invalid, percent};
+use crate::{DeviceDriver, Result, Transport, check, drivers::REPLY_WINDOW, invalid, percent};
 use plugbay_core::{
     BatteryInfo, Command, DeviceCapabilities, Equalizer, NoiseControlMode as Mode, Report,
 };
@@ -120,7 +120,7 @@ impl Xm5 {
         let next = self.seq ^ 1;
         t.write(&frame(DATA, self.seq, request))?;
         let mut result = expected.is_none().then(Vec::new);
-        for _ in 0..16 {
+        for _ in 0..REPLY_WINDOW {
             let (kind, seq, p) = parse(&t.read()?)?;
             if kind == ACK {
                 if seq == next {
