@@ -58,40 +58,75 @@ impl Settings {
             .parent()
             .ok_or_else(|| "Не удалось определить каталог настроек Plugbay".to_string())?;
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        let temporary = parent.join("settings.toml.tmp");
-        let result = (|| {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            use std::io::Write;
-            let mut output = options
-                .open(&temporary)
-                .map_err(|error| error.to_string())?;
-            output
-                .write_all(
-                    toml::to_string(&self)
-                        .map_err(|err| err.to_string())?
-                        .as_bytes(),
-                )
-                .map_err(|error| error.to_string())?;
-            output.sync_all().map_err(|error| error.to_string())?;
-            fs::rename(&temporary, file).map_err(|error| error.to_string())?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
-        }
-        result
+        let data = toml::to_string(&self).map_err(|error| error.to_string())?;
+        // Each writer owns an exclusive 0600 temporary file in the same directory.
+        // A second instance or stale symlink cannot truncate a shared temp file.
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        use std::io::Write;
+        temporary
+            .write_all(data.as_bytes())
+            .map_err(|error| error.to_string())?;
+        temporary.flush().map_err(|error| error.to_string())?;
+        temporary
+            .as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        temporary
+            .persist(file)
+            .map_err(|error| error.error.to_string())?;
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| error.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_saves_leave_one_complete_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.toml");
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writers: Vec<_> = [false, true]
+            .into_iter()
+            .map(|enabled| {
+                let file = file.clone();
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    Settings {
+                        emulator_mode: enabled,
+                        disable_polling: enabled,
+                        ..Settings::default()
+                    }
+                    .save_to(&file)
+                    .unwrap();
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let saved = Settings::load_from(&file).unwrap();
+        assert_eq!(saved.emulator_mode, saved.disable_polling);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_temporary_symlink_never_redirects_settings_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("original");
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("settings.toml.tmp")).unwrap();
+        let file = dir.path().join("settings.toml");
+        Settings::default().save_to(&file).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"keep");
+        assert_eq!(Settings::load_from(&file).unwrap(), Settings::default());
+    }
 
     #[test]
     fn emulator_mode_defaults_to_off() {

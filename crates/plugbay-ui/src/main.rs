@@ -155,7 +155,9 @@ fn run(args: Args) -> Result<(), String> {
     }
     let mut mock = DeviceManager::new(true).map_err(|e| e.to_string())?;
     match args.command {
-        Some(Command::Gadgetbridge { .. } | Command::Companion { .. }) => unreachable!(),
+        Some(Command::Gadgetbridge { .. } | Command::Companion { .. }) => {
+            return Err("Не удалось обработать выбранный файл истории".into());
+        }
         Some(Command::Status { json: false }) => {
             println!("Демонстрация\n{}", status(&mock).tooltip)
         }

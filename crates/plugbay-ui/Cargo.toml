@@ -14,7 +14,7 @@ path = "src/main.rs"
 [features]
 default = ["gui"]
 capture = ["gui"]
-gui = ["plugbay-bt/native", "dep:iced", "dep:iced_renderer", "dep:tokio", "dep:glam", "dep:bytemuck", "dep:flate2", "dep:toml", "dep:image", "dep:chrono", "dep:rfd", "dep:plugbay-sync", "dep:qrcode"]
+gui = ["plugbay-bt/native", "dep:iced", "dep:iced_renderer", "dep:tokio", "dep:glam", "dep:bytemuck", "dep:flate2", "dep:toml", "dep:image", "dep:chrono", "dep:rfd", "dep:plugbay-sync", "dep:qrcode", "dep:tempfile"]
 
 [dependencies]
 plugbay-core.workspace = true
@@ -34,6 +34,7 @@ serde.workspace = true
 serde_json = "1"
 rfd = { version = "0.15.4", optional = true, default-features = false, features = ["xdg-portal", "tokio"] }
 toml = { version = "0.9", optional = true }
+tempfile = { version = "3", optional = true }
 iced = { version = "0.14", optional = true, default-features = false, features = [
     "advanced", "wgpu", "tiny-skia", "image-without-codecs", "x11", "wayland", "tokio", "advanced-shaping", "crisp", "svg",
 ] }

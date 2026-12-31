@@ -8,6 +8,7 @@ pub(super) enum Step {
     Show(Id, usize),
     Prepare(Id, usize),
     Save(Id, usize, Screenshot),
+    Written(Id, usize, String, Result<(), String>),
 }
 const SCREENS: &[(&str, Page, &str, Mode)] = &[
     (
@@ -191,10 +192,11 @@ impl App {
                 self.theme.mode = theme;
                 self.browse = Browse::default();
                 self.query.clear();
-                self.selected = Some(DeviceId(format!("mock-{model}")));
+                let selected = DeviceId(format!("mock-{model}"));
+                self.selected = Some(selected.clone());
                 self.visuals.stop();
                 if model == "watch" || (posters && model == "redmi-buds-8-pro") {
-                    self.visuals.choose(self.selected.clone().unwrap(), finish);
+                    self.visuals.choose(selected, finish);
                 }
                 let mut navigation = self.navigate(page);
                 let name = if posters || poses { "" } else { SCREENS[i].0 };
@@ -279,8 +281,9 @@ impl App {
                 }
             }
             Step::Save(id, i, shot) => {
-                let dest = directory().unwrap();
-                std::fs::create_dir_all(&dest).unwrap();
+                let Some(dest) = directory() else {
+                    return iced::exit();
+                };
                 let name = if poses {
                     sequence[i].0.to_string()
                 } else if posters {
@@ -288,14 +291,27 @@ impl App {
                 } else {
                     SCREENS[i].0.to_string()
                 };
-                std::fs::write(
-                    dest.join(format!(
-                        "{name}-{}x{}.rgba",
-                        shot.size.width, shot.size.height
-                    )),
-                    &shot.rgba,
+                let output = dest.join(format!(
+                    "{name}-{}x{}.rgba",
+                    shot.size.width, shot.size.height
+                ));
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+                            std::fs::write(output, &shot.rgba).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    },
+                    move |result| Message::Capture(Step::Written(id, i, name.clone(), result)),
                 )
-                .unwrap();
+            }
+            Step::Written(id, i, name, result) => {
+                if let Err(error) = result {
+                    eprintln!("Capture failed: {error}");
+                    return iced::exit();
+                }
                 eprintln!("Captured {name}");
                 if name == "emulator-waiting" {
                     Task::future(async { tokio::time::sleep(Duration::from_secs(2)).await })

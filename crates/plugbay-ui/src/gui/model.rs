@@ -205,6 +205,8 @@ impl Mesh {
     fn load(device: &gpu::Device, model: Art) -> Self {
         let bytes = model.mesh();
         let mut raw = Vec::new();
+        // These immutable include_bytes! assets are checked against the GPU
+        // layout by bundled_assets_match_the_gpu_layout, without a GPU.
         flate2::read::ZlibDecoder::new(bytes)
             .read_to_end(&mut raw)
             .expect("bundled mesh");
@@ -313,6 +315,7 @@ impl shader::Pipeline for Studio {
                 cache: None,
             })
         };
+        // The same asset test decodes this immutable image with our enabled codecs.
         let image = image::load_from_memory(include_bytes!("../../assets/devices/dial.webp"))
             .expect("bundled dial")
             .to_rgba8();
@@ -425,7 +428,9 @@ impl shader::Primitive for Pose {
         if p.targets.get(&key).is_none_or(|target| target.size != size) {
             p.targets.insert(key, p.target(device, size));
         }
-        let target = p.targets.get_mut(&key).unwrap();
+        let Some(target) = p.targets.get_mut(&key) else {
+            return;
+        };
         target.used = true;
         if target.pose.as_ref() == Some(self) {
             return;
@@ -474,5 +479,40 @@ impl shader::Primitive for Pose {
         pass.set_bind_group(0, &target.display, &[]);
         pass.draw(0..3, 0..1);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_assets_match_the_gpu_layout() {
+        let models: std::collections::HashSet<_> = Model::CATALOG
+            .iter()
+            .map(|(_, model)| Art::from(*model))
+            .collect();
+        assert_eq!(models.len(), 15);
+        for model in models {
+            let mut raw = Vec::new();
+            flate2::read::ZlibDecoder::new(model.mesh())
+                .read_to_end(&mut raw)
+                .unwrap();
+            let n = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+            assert!(n > 0, "{model:?}");
+            let (points, triangles) = raw[4..].split_at(n.checked_mul(16).unwrap());
+            assert_eq!(points.len(), n * 16);
+            assert!(!triangles.is_empty(), "{model:?}");
+            assert_eq!(triangles.len() % 12, 0, "{model:?}");
+            assert!(u32::try_from(triangles.len()).is_ok(), "{model:?}");
+            for index in triangles.as_chunks::<4>().0 {
+                assert!((u32::from_le_bytes(*index) as usize) < n, "{model:?}");
+            }
+        }
+        let dial = image::load_from_memory(include_bytes!("../../assets/devices/dial.webp"))
+            .unwrap()
+            .to_rgba8();
+        assert!(dial.width() > 0 && dial.height() > 0);
+        assert!(dial.width() <= 2048 && dial.height() <= 2048);
     }
 }
