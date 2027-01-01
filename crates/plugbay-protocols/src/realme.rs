@@ -116,10 +116,8 @@ impl Decoder {
             return Err(invalid());
         };
         match kind {
-            0 | 8 => {
-                self.partial = None;
-                message(data).map(Some)
-            }
+            // A whole notification may arrive between slices of a solicited reply.
+            0 | 8 => message(data).map(Some),
             1 => {
                 let [0, first @ ..] = data else {
                     return Err(invalid());

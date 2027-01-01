@@ -25,6 +25,10 @@ fn published_wire_vectors_and_air8_pro_control_payloads() {
         frame(SET_CODEC, 7, &[8, 1, 0]).unwrap(),
         hex("aa 0a 00 00 1a 04 07 03 00 08 01 00")
     );
+    assert_eq!(
+        frame(SET_CODEC, 8, &[2, 0, 0]).unwrap(),
+        hex("aa 0a 00 00 1a 04 08 03 00 02 00 00")
+    );
     let binding = TapBinding {
         side: EarbudSide::Left,
         gesture: TapGesture::Double,
@@ -112,6 +116,8 @@ fn protocol_slices_validate_order_and_recover_after_an_error() {
     let raw = hex("aa 0d 00 00 08 81 02 06 00 00 01 02 01 03 11");
     let mut decoder = Decoder::default();
     assert_eq!(decoder.decode(&slice(1, 0, &raw[4..7])).unwrap(), None);
+    let notice = frame(0x0204, 0, &[3, 1, 1, 2]).unwrap();
+    assert_eq!(decoder.decode(&notice).unwrap().unwrap().cmd, 0x0204);
     assert_eq!(decoder.decode(&slice(2, 1, &raw[7..10])).unwrap(), None);
     let result = decoder.decode(&slice(3, 2, &raw[10..])).unwrap().unwrap();
     assert_eq!(result, Decoder::default().decode(&raw).unwrap().unwrap());

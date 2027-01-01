@@ -43,7 +43,7 @@ The phone integration is experimental. HealthKit supplies neither watch controls
 
 ### Device catalog
 
-The [catalog](crates/plugbay-core/src/devices.rs) defines 76 Bluetooth profiles. All 76 completed discovery, connection and refresh with `MockTransport`. Native Bluetooth support is experimental. The table lists driver capabilities; available controls depend on the model and firmware.
+The [catalog](crates/plugbay-core/src/devices.rs) defines 77 Bluetooth profiles. All 77 completed discovery, connection and refresh with `MockTransport`. Native Bluetooth support is experimental. The table lists driver capabilities; available controls depend on the model and firmware.
 
 | Devices | Profiles | Transport and protocol | Implemented operations |
 | --- | ---: | --- | --- |
@@ -55,6 +55,7 @@ The [catalog](crates/plugbay-core/src/devices.rs) defines 76 Bluetooth profiles.
 | Bose QC35, QC45, QuietComfort Headphones | 3 | RFCOMM 8, BMAP | Battery and model-specific noise modes |
 | Redmi Buds 5, REDMI Buds 8 Pro | 2 | RFCOMM, RCSP | Battery and ANC. Only 8 Pro supports 20 manual ANC levels, adaptive ANC and three transparency presets. |
 | OPPO Enco Air3 Pro | 1 | RFCOMM, HeyMelody | Battery and ANC |
+| realme Buds Air 8 Pro | 1 | RFCOMM, realme Link / TL | L/R/case battery, ANC, game mode, SBC/AAC/LHDC V5 codec preference and double/triple tap bindings. [Protocol/API and hardware limits](docs/realme.md). |
 | EarFun Air Pro 4 | 1 | RFCOMM, EarFun | Battery and ANC |
 | JBL TUNE230NC TWS, Wave Buds 2 | 2 | BLE GATT, JBL | Battery and ANC |
 | TOZO NC9 Pro | 1 | BLE GATT, TOZO | Earbud battery and ANC; no case reading |

@@ -1547,6 +1547,75 @@ mod tests {
     }
 
     #[test]
+    fn realme_controls_flow_through_sessions_and_codec_restart_invalidates_live_state() {
+        use plugbay_core::{AudioCodec, EarbudSide, TapAction, TapBinding, TapGesture};
+        let mut hub = DeviceManager::new(true).unwrap();
+        let id = DeviceId("mock-realme-buds-air-8-pro".into());
+        let other = DeviceId("mock-freebuds".into());
+        let untouched = hub.device(&other).unwrap().clone();
+        assert_eq!(
+            hub.device(&id).unwrap().codec.as_ref().unwrap().current,
+            AudioCodec::Aac
+        );
+        assert_eq!(hub.device(&id).unwrap().latency, Some(false));
+        for mode in [Mode::Off, Mode::Transparency, Mode::On] {
+            hub.apply(Action::Request(id.clone(), Command::Anc(mode)))
+                .unwrap();
+            assert_eq!(hub.device(&id).unwrap().anc, Some(mode));
+        }
+        hub.apply(Action::Request(id.clone(), Command::Latency(true)))
+            .unwrap();
+        assert_eq!(hub.device(&id).unwrap().latency, Some(true));
+        let before = hub.device(&id).unwrap().tap_bindings.clone().unwrap();
+        let binding = TapBinding {
+            side: EarbudSide::Left,
+            gesture: TapGesture::Triple,
+            action: TapAction::NextTrack,
+        };
+        hub.apply(Action::Request(id.clone(), Command::TapBinding(binding)))
+            .unwrap();
+        let after = hub.device(&id).unwrap().tap_bindings.clone().unwrap();
+        assert!(after.contains(&binding));
+        for old in before
+            .into_iter()
+            .filter(|b| b.side != binding.side || b.gesture != binding.gesture)
+        {
+            assert!(after.contains(&old));
+        }
+        assert_eq!(hub.device(&other).unwrap(), &untouched);
+        hub.apply(Action::Refresh).unwrap();
+        assert_eq!(hub.device(&id).unwrap().tap_bindings.as_ref(), Some(&after));
+        assert_eq!(hub.device(&id).unwrap().latency, Some(true));
+        let battery = hub.device(&id).unwrap().battery.clone();
+        hub.apply(Action::Level(id.clone(), 2, 0)).unwrap();
+        let d = hub.device(&id).unwrap();
+        assert_eq!(d.battery.case, battery.case);
+        assert!(d.battery.status.case.stale);
+        hub.apply(Action::Request(
+            id.clone(),
+            Command::Codec(AudioCodec::LhdcV5),
+        ))
+        .unwrap();
+        assert!(!hub.sessions.contains_key(&id));
+        let d = hub.device(&id).unwrap();
+        assert_eq!(d.connection, Connection::Disconnected);
+        assert!(d.codec.is_none() && d.latency.is_none() && d.tap_bindings.is_none());
+        assert_eq!(d.battery.left, battery.left);
+        assert!(d.battery.status.left.stale);
+        assert!(hub.sessions.contains_key(&other));
+        assert!(matches!(
+            hub.snapshot.activity[0].event,
+            Event::Setting { .. }
+        ));
+        // A fresh simulated link reports AAC: reconnect must trust that reading, not the last SET.
+        hub.apply(Action::Connect(id.clone())).unwrap();
+        assert_eq!(
+            hub.device(&id).unwrap().codec.as_ref().unwrap().current,
+            AudioCodec::Aac
+        );
+    }
+
+    #[test]
     fn redmi_tuning_survives_polling_and_rejects_inactive_or_unknown_levels() {
         use plugbay_core::NoiseTuning as T;
         let mut hub = DeviceManager::new(true).unwrap();

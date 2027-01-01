@@ -314,10 +314,22 @@ mod tests {
             "Soundcore Space One Plus",
             "REDMI Buds 8",
             "REDMI Buds 8 Pro Max",
+            "realme Buds Air 8",
+            "realme Buds Air8 Pro Max",
+            "realme Buds Air 7 Pro",
         ] {
             assert_eq!(identify(name), None);
         }
         assert_eq!(identify("  soundcore Q20i  "), Some(Model::SoundcoreQ20i));
+        assert_eq!(
+            identify("  realme Buds Air8 Pro  "),
+            Some(Model::RealmeBudsAir8Pro)
+        );
+        assert_eq!(
+            serial_service(Model::RealmeBudsAir8Pro).unwrap(),
+            plugbay_protocols::realme::SERVICE
+        );
+        assert!(!Model::RealmeBudsAir8Pro.is_ble());
         assert_eq!(identify(" Redmi Buds 8 Pro "), Some(Model::RedmiBuds8Pro));
         assert_eq!(identify("redmi-buds-8-pro"), Some(Model::RedmiBuds8Pro));
         assert_eq!(
@@ -332,6 +344,33 @@ mod tests {
             identify("soundcore Space One Pro"),
             Some(Model::SoundcoreSpace)
         );
+    }
+    #[test]
+    fn realme_stream_preserves_leb128_headers_and_every_fragment_boundary() {
+        use plugbay_protocols::realme;
+        for n in [0, 8, 120, 121, 124, 250, 4089] {
+            let raw = realme::frame(0x8108, 3, &vec![0; n]).unwrap();
+            for split in 0..=raw.len() {
+                let mut frames = Frames::new(Model::RealmeBudsAir8Pro);
+                frames.push(&raw[..split]).unwrap();
+                if split < raw.len() {
+                    assert_eq!(frames.take().unwrap(), None);
+                }
+                frames.push(&raw[split..]).unwrap();
+                assert_eq!(frames.take().unwrap().as_deref(), Some(raw.as_slice()));
+                assert_eq!(frames.take().unwrap(), None);
+            }
+        }
+        let a = realme::frame(0x8106, 1, &[0, 1, 1, 80]).unwrap();
+        let b = realme::frame(0x810c, 2, &[0, 1, 1, 8]).unwrap();
+        let mut frames = Frames::new(Model::RealmeBudsAir8Pro);
+        frames.push(&[a.as_slice(), b.as_slice()].concat()).unwrap();
+        assert_eq!(frames.take().unwrap(), Some(a.clone()));
+        assert_eq!(frames.take().unwrap(), Some(b));
+        frames.push(&[0xaa, 0x80, 0x80, 0x80]).unwrap();
+        assert!(frames.take().is_err());
+        frames.push(&a).unwrap();
+        assert_eq!(frames.take().unwrap(), Some(a));
     }
     #[test]
     fn soundcore_selects_only_an_unambiguous_advertised_vendor_service() {
