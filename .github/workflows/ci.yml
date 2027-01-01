@@ -20,6 +20,7 @@ concurrency:
 
 jobs:
   rust:
+    if: github.ref != 'refs/heads/feat/macos-menubar-codec-engine' && github.head_ref != 'feat/macos-menubar-codec-engine' && github.base_ref != 'feat/macos-menubar-codec-engine'
     name: Rust checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -49,6 +50,7 @@ jobs:
         run: cargo test --locked -p plugbay-bt --no-default-features
 
   apple-companion:
+    if: github.ref != 'refs/heads/feat/macos-menubar-codec-engine' && github.head_ref != 'feat/macos-menubar-codec-engine' && github.base_ref != 'feat/macos-menubar-codec-engine'
     name: Experimental iOS companion
     runs-on: macos-15
     steps:
@@ -67,3 +69,25 @@ jobs:
           -destination 'generic/platform=iOS Simulator'
           -derivedDataPath dist/ios-build
           CODE_SIGNING_ALLOWED=NO build
+
+  core-portability:
+    name: Core without native dependencies (${{ matrix.os }})
+    if: github.ref == 'refs/heads/feat/macos-menubar-codec-engine' || github.head_ref == 'feat/macos-menubar-codec-engine' || github.base_ref == 'feat/macos-menubar-codec-engine'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.88
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check portable workspace
+        run: cargo check --workspace --no-default-features --locked
+      - name: Test portable workspace
+        run: cargo test --workspace --no-default-features --locked

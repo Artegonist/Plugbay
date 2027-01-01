@@ -55,6 +55,10 @@ enum Page {
 }
 #[derive(Debug, Clone)]
 enum Message {
+    #[cfg(target_os = "macos")]
+    Menu(crate::macos::Request),
+    #[cfg(target_os = "macos")]
+    MenuCompleted(u64, u64, Option<String>),
     Phone(phone::Event),
     Grab(Point),
     Drag(Point),
@@ -96,6 +100,8 @@ enum Message {
     Back,
 }
 struct App {
+    #[cfg(target_os = "macos")]
+    menu: Option<crate::macos::MenuBar>,
     phone: phone::State,
     visuals: Visuals,
     pending: Pending,
@@ -180,6 +186,7 @@ fn transport(d: &DeviceState) -> String {
         GalaxyStandard | GalaxyNew => "RFCOMM  ·  Galaxy Buds".into(),
         Soundcore => "RFCOMM  ·  Soundcore".into(),
         HeyMelody => "RFCOMM  ·  HeyMelody".into(),
+        Realme => "RFCOMM  ·  realme Link".into(),
         Rcsp => "RFCOMM  ·  RCSP".into(),
         EarFun => "RFCOMM  ·  EarFun".into(),
         Bose => "RFCOMM  ·  Bose BMAP".into(),
@@ -214,7 +221,25 @@ impl App {
         let mut visuals = Visuals::default();
         visuals.enabled = !settings.reduce_motion;
         let hub = Controller::spawn(demo);
+        #[cfg(target_os = "macos")]
+        let (menu, menu_task) = match crate::macos::MenuBar::start() {
+            Ok((menu, requests)) => (
+                Some(menu),
+                Task::run(
+                    iced::futures::stream::unfold(requests, |mut requests| async move {
+                        requests.recv().await.map(|request| (request, requests))
+                    }),
+                    Message::Menu,
+                ),
+            ),
+            Err(error) => {
+                eprintln!("plugbay: Menu Bar: {error}");
+                (None, Task::none())
+            }
+        };
         let mut app = Self {
+            #[cfg(target_os = "macos")]
+            menu,
             phone: if demo {
                 phone::State::demo()
             } else {
@@ -245,6 +270,11 @@ impl App {
             notice: None,
         };
         let task = Task::batch([app.listen(), app.load_phone()]);
+        #[cfg(target_os = "macos")]
+        let task = {
+            app.publish_menu();
+            Task::batch([task, menu_task])
+        };
         #[cfg(feature = "capture")]
         let task = Task::batch([task, capture::start()]);
         (app, task)
@@ -252,6 +282,8 @@ impl App {
     fn listen(&mut self) -> Task<Message> {
         let rx = self.hub.store.subscribe();
         self.state = self.hub.store.snapshot();
+        #[cfg(target_os = "macos")]
+        self.publish_menu();
         let generation = self.generation;
         Task::run(
             iced::futures::stream::unfold(rx, |mut rx| async move {
@@ -331,6 +363,59 @@ impl App {
     }
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            #[cfg(target_os = "macos")]
+            Message::Menu(request) => {
+                if request.generation != self.generation {
+                    if let Some(menu) = &self.menu {
+                        menu.reply(request.request, Some("Режим приложения изменился".into()));
+                    }
+                    return Task::none();
+                }
+                if request.action == "open" {
+                    if let Some(menu) = &self.menu {
+                        menu.reply(request.request, None);
+                    }
+                    return window::latest().and_then(window::gain_focus);
+                }
+                let action = request
+                    .action(&self.state)
+                    .and_then(|action| self.hub.send(action).map_err(|error| error.to_string()));
+                match action {
+                    Ok(done) => {
+                        return Task::perform(
+                            async move {
+                                match done.await {
+                                    Ok(Ok(())) => None,
+                                    Ok(Err(error)) => Some(error.message()),
+                                    Err(_) => Some("Обработчик устройств остановлен".into()),
+                                }
+                            },
+                            move |error| {
+                                Message::MenuCompleted(request.generation, request.request, error)
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        if let Some(menu) = &self.menu {
+                            menu.reply(request.request, Some(error));
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Message::MenuCompleted(generation, request, error) => {
+                if let Some(menu) = &self.menu {
+                    menu.reply(
+                        request,
+                        if generation == self.generation {
+                            error
+                        } else {
+                            Some("Режим приложения изменился".into())
+                        },
+                    );
+                }
+                return self.update(Message::Changed(self.generation));
+            }
             Message::Phone(event) => return self.update_phone(event),
             #[cfg(feature = "capture")]
             Message::Capture(step) => return self.capture(step),
@@ -529,6 +614,8 @@ impl App {
                     }
                     self.visuals.telemetry(&self.state, &next);
                     self.state = next;
+                    #[cfg(target_os = "macos")]
+                    self.publish_menu();
                 }
             }
             Message::Poll => {
@@ -587,6 +674,12 @@ impl App {
             }
         }
         Task::none()
+    }
+    #[cfg(target_os = "macos")]
+    fn publish_menu(&self) {
+        if let Some(menu) = &self.menu {
+            menu.publish(&self.state, self.demo, self.generation);
+        }
     }
     fn save_settings(&mut self) {
         if let Err(error) = self.settings.save() {

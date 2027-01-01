@@ -1,0 +1,60 @@
+name: macOS Menu Bar and HD codecs (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-codec-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  apple-silicon:
+    if: github.repository == 'Artegonist/Plugbay' && github.ref == 'refs/heads/feat/macos-menubar-codec-engine'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require Apple Silicon
+        run: test "$(uname -m)" = arm64
+      - uses: dtolnay/rust-toolchain@1.88
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: All Rust and GPU tests
+        run: cargo test --workspace --features plugbay-ui/capture --locked
+      - name: macOS XCTest including C99 LHDC encoder
+        run: swift test --package-path platform/macos --scratch-path target/macos-native-tests
+      - name: Existing Apple companion XCTest
+        run: swift test --package-path mobile/apple --scratch-path target/apple-contract-tests
+      - name: Existing FMC installer tests
+        run: python3 -m unittest discover -s integrations/fmc/tests
+      - name: Build arm64 app and embedded engine
+        run: cargo build --release --locked -p plugbay-ui --target aarch64-apple-darwin
+      - name: Package app, HAL driver and DMG
+        env:
+          BINARY: target/aarch64-apple-darwin/release/plugbay
+        run: packaging/macos/package.sh
+      - name: Verify bundle and helper shutdown without Bluetooth
+        run: |
+          codesign --verify --deep --strict dist/Plugbay.app
+          codesign --verify --strict dist/Plugbay.app/Contents/Resources/PlugbayAudio.driver
+          python3 packaging/macos/smoke-bundle.py
+          hdiutil verify dist/Plugbay-*-macos-aarch64.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Plugbay-macOS-arm64-codec-engine
+          path: |
+            dist/Plugbay-*-macos-aarch64.zip
+            dist/Plugbay-*-macos-aarch64.dmg
+            dist/Plugbay-*-macos-aarch64.tar.gz
+          if-no-files-found: error
+          retention-days: 14

@@ -8,6 +8,8 @@ use std::process::ExitCode;
 pub mod design_tokens;
 #[cfg(feature = "gui")]
 mod gui;
+#[cfg(all(target_os = "macos", feature = "gui"))]
+mod macos;
 #[cfg(feature = "gui")]
 mod settings;
 #[cfg(feature = "gui")]

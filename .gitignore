@@ -1,5 +1,6 @@
 /target/
 /dist/
+/crates/plugbay-ui/dist/
 __pycache__/
 
 # Swift and Xcode local build/user state

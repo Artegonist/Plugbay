@@ -22,11 +22,21 @@ install -m 644 "$ROOT/packaging/macos/Plugbay.icns" "$APP/Contents/Resources/Plu
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_VERSION" "$APP/Contents/Info.plist"
 install -m 644 "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
+"$ROOT/packaging/macos/build-native.sh"
+mkdir -p "$APP/Contents/Helpers"
+ditto "$ROOT/target/macos-bundle/PlugbayMenuBar.app" "$APP/Contents/Helpers/PlugbayMenuBar.app"
+ditto "$ROOT/target/macos-bundle/PlugbayAudio.driver" "$APP/Contents/Resources/PlugbayAudio.driver"
+install -m 755 "$ROOT/packaging/macos/install-audio-driver.sh" "$APP/Contents/Resources/install-audio-driver.sh"
+install -m 644 "$ROOT/MACOS_CODEC_ENGINE.md" "$APP/Contents/Resources/MACOS_CODEC_ENGINE.md"
+# Full corresponding sources and licenses travel with the offline app artifact.
+tar -C "$ROOT/platform/macos" -czf "$APP/Contents/Resources/CodecEngineSources.tar.gz" Package.swift Sources Tests Vendor UPSTREAM.md
+codesign --force --sign - "$APP/Contents/Helpers/PlugbayMenuBar.app"
+codesign --force --sign - "$APP/Contents/Resources/PlugbayAudio.driver"
 codesign --force --sign - "$APP"
 xattr -cr "$APP"
 
 mkdir -p "$OUTPUT_DIR"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUTPUT_DIR/Plugbay-$VERSION-macos-aarch64.zip"
-hdiutil create -volname "Plugbay $VERSION" -srcfolder "$APP" -ov -format UDZO "$OUTPUT_DIR/Plugbay-$VERSION-macos-aarch64.dmg"
+hdiutil create -fs HFS+ -volname "Plugbay $VERSION" -srcfolder "$APP" -ov -format UDZO "$OUTPUT_DIR/Plugbay-$VERSION-macos-aarch64.dmg"
 tar -C "$OUTPUT_DIR" -czf "$OUTPUT_DIR/Plugbay-$VERSION-macos-aarch64.tar.gz" Plugbay.app
 printf 'Created macOS app bundle and archives in %s\n' "$OUTPUT_DIR"
