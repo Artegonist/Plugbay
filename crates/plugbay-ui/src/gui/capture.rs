@@ -12,6 +12,18 @@ pub(super) enum Step {
 }
 const SCREENS: &[(&str, Page, &str, Mode)] = &[
     (
+        "realme-air8-pro",
+        Page::Details,
+        "realme-buds-air-8-pro",
+        Mode::Dark,
+    ),
+    (
+        "realme-controls",
+        Page::Details,
+        "realme-buds-air-8-pro",
+        Mode::Dark,
+    ),
+    (
         "redmi-buds-8-pro",
         Page::Details,
         "redmi-buds-8-pro",
@@ -240,7 +252,10 @@ impl App {
             }
             Step::Prepare(id, i) => {
                 let name = if posters || poses { "" } else { SCREENS[i].0 };
-                let scroll = if matches!(name, "emulator-controls" | "emulator-waiting") {
+                let scroll = if matches!(
+                    name,
+                    "emulator-controls" | "emulator-waiting" | "realme-controls"
+                ) {
                     iced::widget::operation::snap_to_end("content")
                 } else {
                     Task::none()

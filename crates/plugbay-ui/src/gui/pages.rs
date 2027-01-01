@@ -22,7 +22,7 @@ fn section(p: Palette, name: &str, right: impl Into<View>) -> View {
         .align_y(Center)
         .into()
 }
-fn line(p: Palette, label: &str, detail: &str, action: impl Into<View>) -> View {
+pub(super) fn line(p: Palette, label: &str, detail: &str, action: impl Into<View>) -> View {
     let mut caption = column![txt(label, 14, p.text)].spacing(4).width(Fill);
     if !detail.is_empty() {
         caption = caption.push(txt(detail, 12, p.muted));
@@ -351,6 +351,9 @@ impl App {
                     .pending
                     .blocks(&Action::Request(d.id.clone(), Command::ReadAnc));
                 content = content.push(self.tuning(p, d, tuning, busy));
+            }
+            if d.capabilities.low_latency || d.capabilities.codec || d.tap_bindings.is_some() {
+                content = content.push(self.audio_controls(p, d));
             }
             if d.capabilities.equalizer {
                 let busy = self

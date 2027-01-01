@@ -4,7 +4,8 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let state = MenuState(preview: CommandLine.arguments.contains("--preview"))
+    let state = MenuState(preview: CommandLine.arguments.contains("--preview") || CommandLine.arguments.contains("--preview-realme"),
+                          previewRealme: CommandLine.arguments.contains("--preview-realme"))
     private var ending = false
     func applicationDidFinishLaunching(_ notification: Notification) {
         state.shutdown = { NSApp.terminate(nil) }

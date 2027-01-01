@@ -25,8 +25,8 @@ public final class MenuState: ObservableObject {
     private var shutdownDelivered = false
     public var shutdown: (() -> Void)? { didSet { deliverShutdown() } }
 
-    public init(preview: Bool = false) {
-        guard !preview else { loadPreview(); return }
+    public init(preview: Bool = false, previewRealme: Bool = false) {
+        guard !preview else { loadPreview(realme: previewRealme); return }
         input = PipeInput { [weak self] snapshot in
             DispatchQueue.main.async { self?.receive(snapshot) }
         }
@@ -82,7 +82,7 @@ public final class MenuState: ObservableObject {
         DispatchQueue.main.async { self.shutdown?() }
     }
 
-    public func send(_ action: String, mode: NoiseMode? = nil, enabled: Bool? = nil, completion: (() -> Void)? = nil) {
+    public func send(_ action: String, mode: NoiseMode? = nil, enabled: Bool? = nil, codec: HeadsetCodec? = nil, binding: MenuTapBinding? = nil, completion: (() -> Void)? = nil) {
         guard let request = requests.begin() else { return }
         self.completion = completion
         busy = true; error = nil
@@ -90,6 +90,8 @@ public final class MenuState: ObservableObject {
         if let selectedID { payload["device"] = selectedID }
         if let mode { payload["mode"] = mode.rawValue }
         if let enabled { payload["enabled"] = enabled }
+        if let codec { payload["codec"] = codec.rawValue }
+        if let binding { payload["binding"] = binding.payload }
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         do {
             try FileHandle.standardOutput.write(contentsOf: data + Data([10]))
@@ -136,9 +138,24 @@ public final class MenuState: ObservableObject {
         }
     }
 
-    private func loadPreview() {
+    private func loadPreview(realme: Bool) {
         let json = #"{"type":"snapshot","generation":0,"demo":true,"devices":[{"id":"preview","model":"freebuds","name":"HUAWEI FreeBuds 5i","connection":"connected","anc":"on","latency":false,"capabilities":{"anc":true,"low_latency":true,"noise_modes":["on","off","transparency"]},"battery":{"left":82,"right":79,"case":64,"status":{"left":{"active":true,"charging":false,"stale":false},"right":{"active":true,"charging":false,"stale":false},"case":{"active":true,"charging":true,"stale":false}}}}]}"#
-        if let snapshot = try? JSONDecoder().decode(MenuSnapshot.self, from: Data(json.utf8)) { receive(snapshot) }
+        var data = Data(json.utf8)
+        if realme, var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           var devices = object["devices"] as? [[String: Any]], !devices.isEmpty {
+            devices[0]["model"] = "realme-buds-air-8-pro"
+            devices[0]["name"] = "realme Buds Air8 Pro"
+            devices[0]["codec"] = ["current": "aac", "available": ["sbc", "aac", "lhdc_v5"]]
+            devices[0]["capabilities"] = ["anc": true, "low_latency": true, "codec": true, "tap_bindings": true]
+            devices[0]["tap_bindings"] = ["left", "right"].flatMap { side in
+                ["double", "triple"].map { gesture in
+                    ["side": side, "gesture": gesture, "action": gesture == "double" ? "play_pause" : "next_track"]
+                }
+            }
+            object["devices"] = devices
+            data = (try? JSONSerialization.data(withJSONObject: object)) ?? data
+        }
+        if let snapshot = try? JSONDecoder().decode(MenuSnapshot.self, from: data) { receive(snapshot) }
     }
 }
 

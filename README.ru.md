@@ -83,7 +83,7 @@ cd "Plugbay-0.2.0-linux-$(uname -m)"
 | JBL TUNE230NC TWS, Wave Buds 2 · TOZO NC9 Pro | 3 | BLE GATT | Заряд и ANC, без заряда кейса TOZO |
 | Redmi Buds 5 и REDMI Buds 8 Pro | 2 | RFCOMM · RCSP | Заряд и ANC, тонкая настройка только у 8 Pro |
 | OPPO Enco Air3 Pro · EarFun Air Pro 4 | 2 | RFCOMM | Заряд и ANC |
-| realme Buds Air 8 Pro | 1 | RFCOMM · realme Link / TL | Заряд L/R/кейса, ANC, игровой режим, выбор SBC/AAC/LHDC V5 и двойные/тройные тапы через [протокольный API](docs/realme.md) |
+| realme Buds Air 8 Pro | 1 | RFCOMM · realme Link / TL | Заряд L/R/кейса, ANC, игровой режим, выбор SBC/AAC/LHDC V5 и двойные/тройные тапы в окне и Menu Bar; [аппаратная проверка и API](docs/realme.md) |
 | CMF Watch Pro 2 | 1 | BLE GATT · FFF0 | Заряд, сверка времени, тестовое уведомление |
 
 [Полный список моделей и их идентификаторы](crates/plugbay-core/src/devices.rs) · [Драйверы](crates/plugbay-protocols/src)

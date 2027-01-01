@@ -24,12 +24,61 @@ public enum NoiseMode: String, CaseIterable, Decodable {
 public struct DeviceControls: Decodable {
     public let anc, low_latency: Bool
     public let noise_modes: [NoiseMode]?
+    public let codec, tap_bindings: Bool?
+}
+
+/// Earbud TL preference, distinct from the codec negotiated by the macOS audio engine.
+public enum HeadsetCodec: String, CaseIterable, Codable, Identifiable {
+    case lhdcV5 = "lhdc_v5", aac, sbc
+    public var id: String { rawValue }
+    public var title: String { self == .lhdcV5 ? "LHDC V5" : rawValue.uppercased() }
+}
+public struct HeadsetCodecInfo: Decodable {
+    public let current: HeadsetCodec
+    public let available: [HeadsetCodec]
+}
+public enum TapSide: String, CaseIterable, Codable {
+    case left, right
+    public var title: String { self == .left ? "L" : "R" }
+}
+public enum TapGesture: String, CaseIterable, Codable {
+    case double, triple
+    public var title: String { self == .double ? "Двойной тап" : "Тройной тап" }
+    public var actions: [TapAction] {
+        self == .double ? [.disabled, .playPause, .voiceAssistant, .nextTrack] : [.disabled, .voiceAssistant, .previousTrack, .nextTrack, .gameMode]
+    }
+}
+public enum TapAction: String, Codable {
+    case disabled, playPause = "play_pause", voiceAssistant = "voice_assistant"
+    case previousTrack = "previous_track", nextTrack = "next_track", gameMode = "game_mode"
+    public var title: String {
+        switch self {
+        case .disabled: return "Выключено"
+        case .playPause: return "Пауза / воспроизведение"
+        case .voiceAssistant: return "Голосовой помощник"
+        case .previousTrack: return "Предыдущий трек"
+        case .nextTrack: return "Следующий трек"
+        case .gameMode: return "Игровой режим"
+        }
+    }
+}
+public struct MenuTapBinding: Codable, Identifiable {
+    public let side: TapSide
+    public let gesture: TapGesture
+    public let action: TapAction
+    public var id: String { side.rawValue + "-" + gesture.rawValue }
+    public init(side: TapSide, gesture: TapGesture, action: TapAction) {
+        self.side = side; self.gesture = gesture; self.action = action
+    }
+    public var payload: [String: String] { ["side": side.rawValue, "gesture": gesture.rawValue, "action": action.rawValue] }
 }
 public struct MenuDevice: Decodable, Identifiable {
     public let id, model, name, connection: String
     public let battery: Battery
     public let anc: NoiseMode?
     public let latency: Bool?
+    public let codec: HeadsetCodecInfo?
+    public let tap_bindings: [MenuTapBinding]?
     public let capabilities: DeviceControls
     public var connected: Bool { connection == "connected" }
     public func supports(_ mode: NoiseMode) -> Bool {

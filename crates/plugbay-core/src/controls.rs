@@ -1,7 +1,7 @@
 //! Typed sound and tap controls; wire values belong to each protocol.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioCodec {
     Sbc,
@@ -16,21 +16,21 @@ pub struct CodecInfo {
     pub available: Vec<AudioCodec>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EarbudSide {
     Left,
     Right,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TapGesture {
     Double,
     Triple,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TapAction {
     Disabled,
@@ -41,9 +41,23 @@ pub enum TapAction {
     GameMode,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TapBinding {
     pub side: EarbudSide,
     pub gesture: TapGesture,
     pub action: TapAction,
+}
+
+impl crate::DeviceModel {
+    /// The Air8 Pro model's documented action masks, shared by the driver and UI.
+    pub fn tap_actions(self, gesture: TapGesture) -> &'static [TapAction] {
+        use TapAction::*;
+        if self != Self::RealmeBudsAir8Pro {
+            return &[];
+        }
+        match gesture {
+            TapGesture::Double => &[Disabled, PlayPause, VoiceAssistant, NextTrack],
+            TapGesture::Triple => &[Disabled, VoiceAssistant, PreviousTrack, NextTrack, GameMode],
+        }
+    }
 }

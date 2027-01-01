@@ -17,6 +17,10 @@ pub trait RadioAdapter {
     }
     fn reset(&mut self) {}
     fn scan(&mut self) -> Scan;
+    /// Peers already connected by the OS during the last scan; never initiates audio pairing.
+    fn connected_devices(&self) -> &[DeviceId] {
+        &[]
+    }
     /// Optional USB HID discovery. Its failure must not hide Bluetooth peers.
     fn usb(&mut self) -> Result<Vec<(DeviceId, String)>> {
         Ok(Vec::new())
@@ -27,6 +31,11 @@ pub trait RadioAdapter {
 /// Do not infer wire compatibility from a shared family prefix.
 pub fn identify(name: &str) -> Option<Model> {
     let name = name.trim().to_ascii_lowercase();
+    // Whitespace and the Chinese brand do not change the exact Air8 Pro model.
+    let compact: String = name.chars().filter(|c| !c.is_whitespace()).collect();
+    if matches!(compact.as_str(), "realmebudsair8pro" | "真我budsair8pro") {
+        return Some(Model::RealmeBudsAir8Pro);
+    }
     let name = match name.as_str() {
         "jbl tune230nc tws-le" => "jbl tune230nc tws",
         "jbl wave buds 2-le" => "jbl wave buds 2",
@@ -371,6 +380,25 @@ mod tests {
         assert!(frames.take().is_err());
         frames.push(&a).unwrap();
         assert_eq!(frames.take().unwrap(), Some(a));
+    }
+    #[test]
+    fn realme_global_and_cn_aliases_still_require_air8_pro() {
+        for name in [
+            "真我Buds Air8 Pro",
+            "真我 Buds Air 8 Pro",
+            "realme  Buds Air8 Pro",
+            " REALME BUDS AIR 8 PRO ",
+        ] {
+            assert_eq!(identify(name), Some(Model::RealmeBudsAir8Pro), "{name}");
+        }
+        for name in [
+            "真我Buds Air8",
+            "真我Buds Air7 Pro",
+            "真我Buds Air8 Pro Max",
+            "realme Buds Air 8 Pro 2",
+        ] {
+            assert_eq!(identify(name), None, "{name}");
+        }
     }
     #[test]
     fn soundcore_selects_only_an_unambiguous_advertised_vendor_service() {

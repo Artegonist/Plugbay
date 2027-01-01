@@ -82,8 +82,12 @@ async fn powered_adapter(session: &Session) -> Result<bluer::Adapter> {
     Ok(adapter)
 }
 
-pub(super) fn scan(remaining: &Remaining<'_>) -> Result<Found> {
-    wait_with(8, remaining, async {
+pub(super) fn scan(
+    remaining: &Remaining<'_>,
+    known: &mut HashMap<DeviceId, Option<Model>>,
+    connected: &mut Vec<DeviceId>,
+) -> Result<Found> {
+    let peers = wait_with(8, remaining, async {
         let session = Session::new().await.map_err(bluez_error)?;
         let adapter = powered_adapter(&session).await?;
         let mut found = vec![];
@@ -104,15 +108,34 @@ pub(super) fn scan(remaining: &Remaining<'_>) -> Result<Found> {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 result => result?,
             };
-            if let Some(name) = name
-                && let Some(m) = model(&name)
-                && !m.is_ble()
-            {
-                found.push((DeviceId(address.to_string()), m));
+            if let Some(name) = name {
+                let active = d.is_connected().await.map_err(bluez_error)?;
+                let candidate = model(&name).is_none()
+                    && active
+                    && d.uuids()
+                        .await
+                        .map_err(bluez_error)?
+                        .unwrap_or_default()
+                        .contains(&Uuid::from_u128(plugbay_protocols::realme::SERVICE));
+                found.push((DeviceId(address.to_string()), name, candidate, active));
             }
         }
         Ok(found)
-    })
+    })?;
+    let mut found = Vec::new();
+    for (id, name, candidate, active) in peers {
+        if let Some(m) = classic_model(&id, &name, candidate, known, remaining)?
+            && !m.is_ble()
+        {
+            if active {
+                connected.push(id.clone());
+                found.insert(0, (id, m));
+            } else {
+                found.push((id, m));
+            }
+        }
+    }
+    Ok(found)
 }
 struct Serial {
     stream: Stream,

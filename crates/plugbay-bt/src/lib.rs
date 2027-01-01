@@ -19,6 +19,11 @@ use plugbay_protocols::drivers::{Buds, FreeBuds, Watch};
 pub use plugbay_protocols::{DeviceDriver, Transport};
 #[cfg(feature = "native")]
 pub use radio::PLATFORM;
+/// One native adapter for explicit, headless hardware diagnostics on its owning thread.
+#[cfg(feature = "native")]
+pub fn native_adapter() -> impl adapter::RadioAdapter {
+    radio::Radio::default()
+}
 use std::{
     collections::HashMap,
     io,
@@ -847,6 +852,7 @@ impl DeviceManager {
                     self.snapshot.scanning = true;
                     publish(&self.snapshot);
                     let scan = radio.scan();
+                    let connected = radio.connected_devices().to_vec();
                     let usb = if Cancellation::check(self.cancellation.as_deref()).is_ok() {
                         radio.usb()
                     } else {
@@ -875,6 +881,17 @@ impl DeviceManager {
                             let err = TransportError::Usb(e);
                             self.snapshot.error = Some(err.message());
                             self.scan_warning = Some(("USB HID", err));
+                        }
+                    }
+                    for id in connected {
+                        Cancellation::check(self.cancellation.as_deref())?;
+                        if !self.sessions.contains_key(&id)
+                            && self.snapshot.devices.iter().any(|d| d.id == id)
+                            && let Err(error) = self.connect(&id, publish)
+                        {
+                            let label = format!("Автоподключение управления: {}", error.message());
+                            self.snapshot.error.get_or_insert_with(|| label.clone());
+                            self.snapshot.log(Event::ConnectionStep { id, label });
                         }
                     }
                 }
@@ -1130,6 +1147,41 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scan_reads_only_supported_peers_already_connected_by_the_os() {
+        struct ConnectedAdapter {
+            connected: Vec<DeviceId>,
+        }
+        impl adapter::RadioAdapter for ConnectedAdapter {
+            fn scan(&mut self) -> adapter::Scan {
+                adapter::Scan {
+                    classic: Ok(vec![
+                        (DeviceId("realme".into()), Model::RealmeBudsAir8Pro),
+                        (DeviceId("offline".into()), Model::HuaweiFreeBuds5i),
+                    ]),
+                    ble: Ok(vec![]),
+                }
+            }
+            fn connected_devices(&self) -> &[DeviceId] {
+                &self.connected
+            }
+            fn open(&mut self, id: &DeviceId, model: Model) -> io::Result<Box<dyn Transport>> {
+                assert_eq!(id.0, "realme");
+                Ok(Box::new(MockTransport::new(model, [88, 79, 61])))
+            }
+        }
+        let mut hub = DeviceManager::with_adapter(ConnectedAdapter {
+            connected: vec![DeviceId("realme".into()), DeviceId("unknown".into())],
+        });
+        hub.apply(Action::Scan).unwrap();
+        let id = DeviceId("realme".into());
+        assert_eq!(hub.device(&id).unwrap().connection, Connection::Connected);
+        assert_eq!(hub.device(&id).unwrap().battery.left, Some(88));
+        assert!(hub.device(&id).unwrap().codec.is_some());
+        assert!(!hub.sessions.contains_key(&DeviceId("offline".into())));
+        hub.apply(Action::Scan).unwrap();
+        assert_eq!(hub.sessions.len(), 1);
+    }
     use plugbay_core::{Equalizer, NoiseControlMode as Mode};
 
     #[test]

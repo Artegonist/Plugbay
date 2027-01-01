@@ -35,6 +35,7 @@ mod widgets;
 use widgets::*;
 mod actions;
 mod browse;
+mod controls;
 mod model;
 mod pages;
 mod phone;
@@ -270,6 +271,11 @@ impl App {
             notice: None,
         };
         let task = Task::batch([app.listen(), app.load_phone()]);
+        let task = if !demo {
+            Task::batch([task, app.update(Message::Do(Action::Scan))])
+        } else {
+            task
+        };
         #[cfg(target_os = "macos")]
         let task = {
             app.publish_menu();

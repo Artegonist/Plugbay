@@ -167,6 +167,49 @@ pub(super) struct Radio {
     // CoreBluetooth peripherals hold only a weak reference to their manager.
     adapter: Option<Adapter>,
     peripherals: HashMap<DeviceId, (Model, Peripheral)>,
+    classic_models: HashMap<DeviceId, Option<Model>>,
+    connected: Vec<DeviceId>,
+}
+
+/// A shared SDP service is only a candidate. A renamed OPPO/realme peer must return
+/// the exact Air8 Pro product ID before it can receive any model-specific command.
+fn classic_model(
+    id: &DeviceId,
+    name: &str,
+    connected_vendor: bool,
+    known: &mut HashMap<DeviceId, Option<Model>>,
+    remaining: &Remaining<'_>,
+) -> Result<Option<Model>> {
+    if let Some(model) = model(name) {
+        known.insert(id.clone(), Some(model));
+        return Ok(Some(model));
+    }
+    if let Some(model) = known.get(id) {
+        return Ok(*model);
+    }
+    if !connected_vendor {
+        return Ok(None);
+    }
+    let started = std::time::Instant::now();
+    let bounded = || {
+        let left = Duration::from_secs(4)
+            .checked_sub(started.elapsed())
+            .ok_or(ErrorKind::TimedOut)?;
+        Ok(left.min(remaining()?))
+    };
+    let result = classic::open(id, Model::RealmeBudsAir8Pro, &bounded).and_then(|mut link| {
+        let mut exchange = crate::Exchange::new(link.as_mut(), None, 4);
+        plugbay_protocols::realme::Buds::identify(&mut exchange)
+    });
+    match result {
+        Ok(model) => {
+            known.insert(id.clone(), model);
+            Ok(model)
+        }
+        Err(e) if e.kind() == ErrorKind::ConnectionAborted => Err(e),
+        // An optional identification failure must not hide the other paired devices.
+        Err(_) => Ok(None),
+    }
 }
 impl Radio {
     async fn powered_adapter(&self) -> Result<&Adapter> {
@@ -210,7 +253,8 @@ impl RadioAdapter for Radio {
     }
     fn scan(&mut self) -> Scan {
         let remaining = operation(self.cancel.clone());
-        let classic = classic::scan(&remaining);
+        self.connected.clear();
+        let classic = classic::scan(&remaining, &mut self.classic_models, &mut self.connected);
         let ble = wait_with(4, &remaining, async {
             if self.adapter.is_none() {
                 self.adapter = Manager::new()
@@ -266,6 +310,9 @@ impl RadioAdapter for Radio {
             self.reset();
         }
         Scan { classic, ble }
+    }
+    fn connected_devices(&self) -> &[DeviceId] {
+        &self.connected
     }
     fn open(&mut self, id: &DeviceId, model: Model) -> Result<Box<dyn Transport>> {
         if model == Model::UsbHeadset {
@@ -466,6 +513,31 @@ impl Drop for Ble {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn known_classic_identity_survives_a_rename_without_opening_another_channel() {
+        let id = DeviceId("fixture".into());
+        let mut known = HashMap::new();
+        let no_io = || -> Result<Duration> { panic!("name/cache lookup must not touch the radio") };
+        assert_eq!(
+            classic_model(&id, "真我Buds Air8 Pro", false, &mut known, &no_io).unwrap(),
+            Some(Model::RealmeBudsAir8Pro)
+        );
+        assert_eq!(
+            classic_model(&id, "My earbuds", true, &mut known, &no_io).unwrap(),
+            Some(Model::RealmeBudsAir8Pro)
+        );
+        assert_eq!(
+            classic_model(
+                &DeviceId("another".into()),
+                "My earbuds",
+                false,
+                &mut known,
+                &no_io
+            )
+            .unwrap(),
+            None
+        );
+    }
     use crate::TransportError;
 
     #[tokio::test]

@@ -17,6 +17,12 @@ use std::{
 };
 pub const PLATFORM: &str = "macOS · IOBluetooth";
 
+fn trace(stage: &str, status: Option<i32>) {
+    if std::env::var_os("PLUGBAY_BT_TRACE").is_some_and(|v| v == "1") {
+        eprintln!("IOBluetooth {stage}: {status:?}");
+    }
+}
+
 fn powered_adapter() -> Result<()> {
     // SAFETY: both getters operate synchronously on the retained controller.
     unsafe {
@@ -37,7 +43,7 @@ fn check_status(operation: &str, status: i32) -> Result<()> {
         0xe000_02e3 => ErrorKind::NetworkDown,
         0xe002_0003 => ErrorKind::AddrNotAvailable,
         0xe000_02c0 | 0xe000_02f0 => ErrorKind::NotFound,
-        0xe000_02cd | 0xe000_02d7 | 0x02 => ErrorKind::NotConnected,
+        0xe000_02cd | 0xe000_02d7 | 0xe000_02e7 | 0xe000_02e9 | 0x02 => ErrorKind::NotConnected,
         0xe000_02d6 | 0xe000_02ed | 0x04 | 0x08 | 0x10 | 0x22 => ErrorKind::TimedOut,
         0x05 | 0x0d..=0x0f => ErrorKind::ConnectionRefused,
         _ => ErrorKind::Other,
@@ -101,6 +107,7 @@ fn sdp_port(device: &Device, model: Model, remaining: &Remaining<'_>) -> Result<
     // services timestamp to advance, so no callback can outlive a timed-out query.
     unsafe {
         let previous = device.getLastServicesUpdate();
+        trace("SDP start", None);
         check_status("performSDPQuery", device.performSDPQuery(None))?;
         let start = Instant::now();
         while device.getLastServicesUpdate() == previous {
@@ -110,6 +117,7 @@ fn sdp_port(device: &Device, model: Model, remaining: &Remaining<'_>) -> Result<
             }
             pump_run_loop();
         }
+        trace("SDP complete", None);
         let advertised = if model.protocol() == plugbay_core::Protocol::Soundcore {
             advertised_services(device)
         } else {
@@ -133,25 +141,51 @@ fn sdp_port(device: &Device, model: Model, remaining: &Remaining<'_>) -> Result<
     }
 }
 
-pub(super) fn scan(remaining: &Remaining<'_>) -> Result<Found> {
+pub(super) fn scan(
+    remaining: &Remaining<'_>,
+    known: &mut HashMap<DeviceId, Option<Model>>,
+    connected: &mut Vec<DeviceId>,
+) -> Result<Found> {
     remaining()?;
     autoreleasepool(|_| {
         powered_adapter()?;
         let mut found = vec![];
         // SAFETY: pairedDevices returns an NSArray; check the class before using each entry.
         unsafe {
-            if let Some(peers) = Device::pairedDevices() {
+            for peers in [Device::pairedDevices(), Device::recentDevices(64)]
+                .into_iter()
+                .flatten()
+            {
                 for item in peers.iter() {
                     remaining()?;
                     let Some(device) = item.downcast_ref::<Device>() else {
                         continue;
                     };
-                    if let (Some(name), Some(address)) =
+                    if !device.isPaired() && !device.isConnected() {
+                        continue;
+                    }
+                    let (Some(name), Some(address)) =
                         (device.nameOrAddress(), device.addressString())
-                        && let Some(m) = model(&name.to_string())
+                    else {
+                        continue;
+                    };
+                    let id = DeviceId(address.to_string());
+                    if found.iter().any(|(previous, _)| *previous == id) {
+                        continue;
+                    }
+                    let candidate = device.isConnected()
+                        && advertised_services(device)
+                            .contains(&plugbay_protocols::realme::SERVICE);
+                    if let Some(m) =
+                        classic_model(&id, &name.to_string(), candidate, known, remaining)?
                         && !m.is_ble()
                     {
-                        found.push((DeviceId(address.to_string()), m));
+                        if device.isConnected() {
+                            connected.push(id.clone());
+                            found.insert(0, (id, m));
+                        } else {
+                            found.push((id, m));
+                        }
                     }
                 }
             }
@@ -187,8 +221,7 @@ impl Callback {
             *native = Some(owner);
         }
     }
-    fn finish_close(&self) -> Option<Retained<NSObject>> {
-        self.close();
+    fn finish_native(&self) -> Option<Retained<NSObject>> {
         let mut native = self.native_owner.lock().unwrap_or_else(|e| e.into_inner());
         self.native_closed.store(true, Ordering::Release);
         native.take()
@@ -237,9 +270,8 @@ impl Callback {
 
 define_class!(
     // SAFETY: NSObject has no additional subclassing requirements. No references to the
-    // callback buffer escape. A successful open keeps the native pair alive until
-    // rfcommChannelClosed breaks its ownership cycle; that callback retains self
-    // locally so removing the pair cannot destroy its own receiver mid-call.
+    // callback buffer escape. A submitted open keeps the native pair alive until
+    // a terminal callback, including after Rust cancels a still-pending open.
     #[unsafe(super=NSObject)]
     #[name="PlugbaySerialDelegate"]
     #[ivars=Callback]
@@ -249,20 +281,25 @@ define_class!(
         // SAFETY: the SDK passes a nullable channel and an IOReturn (signed 32 bits).
         #[unsafe(method(rfcommChannelOpenComplete:status:))]
         unsafe fn opened(&self, channel: Option<&Channel>, status: i32) {
+            trace("open callback", Some(status));
             let _ = self.ivars().opened.set(status);
-            if status == 0 && let Some(channel) = channel {
+            if status != 0 {
+                self.retire_native(channel);
+            } else if let Some(channel) = channel {
                 self.ivars().retain_until_closed(channel);
+                // closeChannel while opening is not a completed cancellation.
+                // A late success must close the channel again, otherwise the
+                // retired attempt occupies the remote RFCOMM service forever.
+                if self.ivars().closed.load(Ordering::Acquire) {
+                    unsafe { channel.closeChannel(); }
+                }
             }
         }
         #[unsafe(method(rfcommChannelClosed:))]
         unsafe fn closed(&self, channel: Option<&Channel>) {
-            let _target = self.retain();
-            let _owner = self.ivars().finish_close();
-            if let Some(channel) = channel {
-                // SAFETY: this is the SDK's callback channel. Keep any native
-                // close lease in _owner until after detaching and returning.
-                unsafe { channel.setDelegate(None); }
-            }
+            trace("close callback", None);
+            self.ivars().close();
+            self.retire_native(channel);
         }
         #[unsafe(method(rfcommChannelWriteComplete:refcon:status:))]
         unsafe fn written(&self, _channel: Option<&Channel>, context: *mut c_void, status: i32) {
@@ -285,6 +322,25 @@ define_class!(
         }
     }
 );
+
+impl Delegate {
+    fn retire_native(&self, channel: Option<&Channel>) {
+        let target = self.retain();
+        let owner = self.ivars().finish_native();
+        if let Some(channel) = channel {
+            // SAFETY: the callback's channel and receiver remain retained.
+            unsafe {
+                channel.setDelegate(None);
+            }
+        }
+        // IOBluetooth still uses its receiver after invoking our selector.
+        // Release in the caller's pool after its native callback unwinds.
+        if let Some(owner) = owner {
+            let _ = Retained::autorelease_ptr(owner);
+        }
+        let _ = Retained::autorelease_ptr(target);
+    }
+}
 
 // Closing Rust's owner permanently invalidates callbacks, independently of the
 // OS channel's lifetime. Late callbacks can only touch this attempt's state.
@@ -371,8 +427,8 @@ pub(super) fn open(
         powered_adapter()?;
         remaining()?;
         let delegate = DelegateGuard::new();
-        // SAFETY: the out parameter is valid for the duration of the method call;
-        // Serial owns the returned +1 channel and keeps its delegate alive.
+        // SAFETY: the SDK binding retains its autoreleasing out parameter;
+        // Serial owns that reference and keeps its delegate alive.
         unsafe {
             let device = Device::deviceWithAddressString(Some(&NSString::from_str(&id.0)))
                 .ok_or(ErrorKind::NotFound)?;
@@ -382,22 +438,26 @@ pub(super) fn open(
                 sdp_port(&device, m, remaining)?
             };
             remaining()?;
-            // IOBluetoothDevice.h: this out parameter transfers +1 on success.
-            // An &mut Option<Retained<_>> would add a second retain on writeback.
-            let mut raw: *mut Channel = std::ptr::null_mut();
-            let status: i32 = msg_send![&*device, openRFCOMMChannelAsync: &raw mut raw,
-                withChannelID: port, delegate: &*delegate];
+            // Do not adopt the raw output as +1: despite the legacy header's
+            // wording, modern IOBluetooth returns it through an autoreleasing
+            // out parameter. from_raw causes a reproducible over-release on
+            // the next open (NSZombie: IOBluetoothRFCOMMChannel release).
+            let mut output = None;
+            let status = device.openRFCOMMChannelAsync_withChannelID_delegate(
+                Some(&mut output),
+                port,
+                Some(&delegate),
+            );
+            trace("open submitted", Some(status));
             check_status("openRFCOMMChannelAsync", status)?;
-            let channel = Retained::from_raw(raw).ok_or(ErrorKind::NotConnected)?;
+            let channel = output.ok_or(ErrorKind::NotConnected)?;
             // setDelegate: is non-retaining. Tie the target (and any outstanding
             // write buffer) to the OS channel even after a timeout or failed detach.
-            // No cycle: the delegate never retains the channel.
+            // The reverse lease includes pending opens. Releasing the channel
+            // on cancellation before OpenComplete causes EXC_BAD_ACCESS in
+            // IOBluetooth's coordinatorQueue on macOS 27.3.
             retain_delegate(&channel, &delegate);
-            // The completion may have arrived synchronously before the out
-            // parameter was adopted. Cover that path as well as the callback.
-            if delegate.ivars().opened.get() == Some(&0) {
-                delegate.ivars().retain_until_closed(&channel);
-            }
+            delegate.ivars().retain_until_closed(&channel);
             let pending = Some(Serial {
                 channel,
                 delegate,
@@ -564,13 +624,40 @@ mod tests {
             let callback = weak_target.load().unwrap();
             assert!(weak_owner.load().is_some());
             // SAFETY: exercise the real native close selector, with no hardware.
-            unsafe {
+            autoreleasepool(|_| unsafe {
                 let _: () = msg_send![&*callback, rfcommChannelClosed: None::<&Channel>];
-            }
+            });
             assert!(weak_owner.load().is_none());
             callback.ivars().retain_until_closed(&NSObject::new());
             assert!(callback.ivars().native_owner.lock().unwrap().is_none());
             drop(callback);
+            assert!(weak_target.load().is_none());
+        });
+    }
+
+    #[test]
+    fn pending_channel_outlives_cancel_and_failure_releases_it_after_callback() {
+        autoreleasepool(|_| {
+            let target = DelegateGuard::new();
+            let owner = NSObject::new();
+            retain_delegate(&owner, &target);
+            target.ivars().retain_until_closed(&owner);
+            let weak_target = objc2::rc::Weak::from_retained(&target.0);
+            let weak_owner = objc2::rc::Weak::from_retained(&owner);
+            drop(owner);
+            drop(target); // cancellation before OpenComplete
+            assert!(weak_owner.load().is_some());
+            autoreleasepool(|_| {
+                let callback = weak_target.load().unwrap();
+                unsafe {
+                    let _: () = msg_send![&*callback, rfcommChannelOpenComplete: None::<&Channel>, status: 0x0ei32];
+                }
+                assert!(
+                    weak_owner.load().is_some(),
+                    "native caller still uses its channel"
+                );
+            });
+            assert!(weak_owner.load().is_none());
             assert!(weak_target.load().is_none());
         });
     }

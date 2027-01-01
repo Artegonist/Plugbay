@@ -228,8 +228,11 @@ fn codec_mask_and_tap_tables_are_model_scoped() {
     assert!(codecs(&[0x83]).is_err());
     for c in [AudioCodec::Sbc, AudioCodec::Aac, AudioCodec::LhdcV5] {
         assert_eq!(codec(&[codec_value(c)]).unwrap(), c);
+        for hires in [0, 1] {
+            assert_eq!(codec(&[codec_value(c), hires]).unwrap(), c);
+        }
     }
-    for p in [&[][..], &[3], &[7], &[8, 0]] {
+    for p in [&[][..], &[3], &[7], &[8, 2], &[2, 0, 0]] {
         assert!(codec(p).is_err());
     }
     let bindings = tap_bindings(&[4, 1, 1, 2, 1, 2, 1, 3, 17, 1, 6, 2, 29, 2, 1, 4, 8]).unwrap();
@@ -268,6 +271,32 @@ fn codec_mask_and_tap_tables_are_model_scoped() {
             })
             .is_err()
         );
+    }
+}
+
+#[test]
+fn live_air8_codec_replies_keep_the_hires_byte_and_undercounted_length() {
+    let current = hex("aa 0a 00 00 14 81 06 02 00 00 02 00");
+    let packet = Decoder::default().decode(&current).unwrap().unwrap();
+    assert_eq!(codec(&packet.payload[1..]).unwrap(), AudioCodec::Aac);
+    let offered = hex("aa 0a 00 00 23 81 05 02 00 00 83 00");
+    let packet = Decoder::default().decode(&offered).unwrap().unwrap();
+    assert_eq!(
+        codecs(&packet.payload[1..]).unwrap(),
+        [AudioCodec::Sbc, AudioCodec::Aac, AudioCodec::LhdcV5]
+    );
+}
+
+#[test]
+fn renamed_device_requires_exact_product_identity_before_model_controls() {
+    for (payload, expected) in [
+        (vec![0, 0x12, 0x6c, 6], Some(DeviceModel::RealmeBudsAir8Pro)),
+        (vec![0, 0x12, 0x4c, 6], None),
+    ] {
+        let mut link = Script::new(vec![]);
+        link.steps = [(PRODUCT, vec![], payload)].into();
+        assert_eq!(Buds::identify(&mut link).unwrap(), expected);
+        link.done();
     }
 }
 

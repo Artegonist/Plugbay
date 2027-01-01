@@ -10,6 +10,7 @@ use std::io::{self, ErrorKind};
 
 pub const SERVICE: u128 = 0x0000079a_d102_11e1_9b23_00025b00a5a5;
 pub const INFO: u16 = 0x0100;
+pub const PRODUCT: u16 = 0x0103;
 pub const BATTERY: u16 = 0x0106;
 pub const TAPS: u16 = 0x0108;
 pub const ANC: u16 = 0x010c;
@@ -233,6 +234,11 @@ pub fn codec_value(codec: AudioCodec) -> u8 {
     }
 }
 pub fn codec(payload: &[u8]) -> Result<AudioCodec> {
+    // Air8 Pro returns a second Hi-Res byte (AAC: 02 00); older TL replies omit it.
+    let payload = match payload {
+        [value, 0..=1] => std::slice::from_ref(value),
+        other => other,
+    };
     match payload {
         [1] => Ok(AudioCodec::Sbc),
         [2] => Ok(AudioCodec::Aac),
@@ -271,16 +277,9 @@ fn tap_action(value: u8) -> Result<TapAction> {
 pub fn tap_payload(binding: TapBinding) -> Result<[u8; 5]> {
     use TapAction::*;
     // Air8 Pro: double 581, triple 8801 in realme Link's option masks.
-    let allowed = match binding.gesture {
-        TapGesture::Double => matches!(
-            binding.action,
-            Disabled | PlayPause | VoiceAssistant | NextTrack
-        ),
-        TapGesture::Triple => matches!(
-            binding.action,
-            Disabled | VoiceAssistant | PreviousTrack | NextTrack | GameMode
-        ),
-    };
+    let allowed = DeviceModel::RealmeBudsAir8Pro
+        .tap_actions(binding.gesture)
+        .contains(&binding.action);
     if !allowed {
         return Err(unsupported());
     }
@@ -342,6 +341,22 @@ pub struct Buds {
     decoder: Decoder,
 }
 impl Buds {
+    /// Read only the TL product identity, after verifying the advertised vendor service.
+    pub fn identify(link: &mut dyn Transport) -> Result<Option<DeviceModel>> {
+        Ok((Self::product_id(link)? == 0x066c12).then_some(DeviceModel::RealmeBudsAir8Pro))
+    }
+    pub fn product_id(link: &mut dyn Transport) -> Result<u32> {
+        let mut query = Self {
+            seq: 0,
+            caps: DeviceCapabilities::default(),
+            decoder: Decoder::default(),
+        };
+        let payload = query.exchange(link, PRODUCT, &[])?;
+        let [a, b, c] = payload.as_slice() else {
+            return Err(invalid());
+        };
+        Ok(u32::from_le_bytes([*a, *b, *c, 0]))
+    }
     pub fn open(model: DeviceModel, link: &mut dyn Transport) -> Result<Self> {
         if model != DeviceModel::RealmeBudsAir8Pro {
             return Err(unsupported());
@@ -367,9 +382,17 @@ impl Buds {
     fn exchange(&mut self, link: &mut dyn Transport, cmd: u16, data: &[u8]) -> Result<Vec<u8>> {
         self.seq = if self.seq >= 0xbf { 1 } else { self.seq + 1 };
         let replies = Replies::new(link);
-        link.write(&frame(cmd, self.seq, data)?)?;
+        let outgoing = frame(cmd, self.seq, data)?;
+        let trace = std::env::var_os("PLUGBAY_REALME_TRACE").is_some_and(|v| v == "1");
+        if trace {
+            eprintln!("realme TX {outgoing:02x?}");
+        }
+        link.write(&outgoing)?;
         loop {
             let raw = replies.read(link)?;
+            if trace {
+                eprintln!("realme RX {raw:02x?}");
+            }
             let Some(packet) = self.decoder.decode(&raw)? else {
                 continue;
             };
@@ -384,7 +407,11 @@ impl Buds {
                     } else {
                         ErrorKind::ConnectionRefused
                     },
-                    format!("realme: команда {cmd:04x}, статус {status:02x}"),
+                    if cmd == SET_ANC && status == 0x0e {
+                        "realme: наденьте наушники для переключения ANC (статус 0e)".into()
+                    } else {
+                        format!("realme: команда {cmd:04x}, статус {status:02x}")
+                    },
                 ));
             }
             return Ok(payload.to_vec());

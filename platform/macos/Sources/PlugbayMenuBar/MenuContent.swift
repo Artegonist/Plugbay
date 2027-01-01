@@ -26,9 +26,15 @@ struct MenuContent: View {
                         ForEach(state.devices) { Text($0.name).tag(Optional($0.id)) }
                     }.labelsHidden().disabled(state.busy || engine.busy)
                 }
-                headphoneCard(device)
-                controls(device)
-                codecCard
+                ScrollView {
+                    VStack(spacing: 16) {
+                        headphoneCard(device)
+                        controls(device)
+                        if let codec = device.codec { headsetCodec(device, info: codec) }
+                        if let bindings = device.tap_bindings, !bindings.isEmpty { taps(device, bindings: bindings) }
+                        codecCard
+                    }
+                }.frame(maxHeight: 650)
             } else {
                 VStack(spacing: 14) {
                     Image(systemName: "headphones.circle").font(.system(size: 52, weight: .ultraLight)).foregroundStyle(Ink.blue)
@@ -153,7 +159,7 @@ struct MenuContent: View {
     private var codecCard: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                eyebrow("КАЧЕСТВО ЗВУКА")
+                eyebrow("HD-АУДИО macOS")
                 Spacer()
                 Text(engine.active?.title ?? (engine.phase == .system ? "macOS" : "A2DP…")).font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(Ink.mint).padding(.horizontal, 7).padding(.vertical, 4)
@@ -190,6 +196,34 @@ struct MenuContent: View {
                     .buttonStyle(.bordered).controlSize(.small)
             }
         }.padding(14).background(Ink.surface, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func headsetCodec(_ device: MenuDevice, info: HeadsetCodecInfo) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            eyebrow("КОДЕК НАУШНИКОВ")
+            Picker("Кодек наушников", selection: Binding(get: { info.current }, set: { state.send("codec", codec: $0) })) {
+                ForEach(HeadsetCodec.allCases.filter { info.available.contains($0) }) { codec in
+                    Text(codec.title).tag(codec)
+                }
+            }.pickerStyle(.segmented)
+                .disabled(state.busy || engine.ownsAudio || !device.connected || device.capabilities.codec != true)
+            Text("Наушники могут переподключиться. Для аудиопотока LHDC V5 на Mac включите HD-аудио ниже.")
+                .font(.system(size: 10)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+        }.padding(14).background(Ink.surface, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func taps(_ device: MenuDevice, bindings: [MenuTapBinding]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            eyebrow("ЖЕСТЫ НАУШНИКОВ")
+            ForEach(bindings) { binding in
+                Picker("\(binding.side.title) · \(binding.gesture.title)", selection: Binding(get: { binding.action }, set: {
+                    state.send("tap", binding: MenuTapBinding(side: binding.side, gesture: binding.gesture, action: $0))
+                })) {
+                    ForEach(binding.gesture.actions, id: \.self) { Text($0.title).tag($0) }
+                }
+            }
+        }.padding(14).background(Ink.surface, in: RoundedRectangle(cornerRadius: 14))
+            .disabled(state.busy || engine.busy || !device.connected || device.capabilities.tap_bindings != true)
     }
 
     private var footer: some View {

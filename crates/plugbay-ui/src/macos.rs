@@ -1,6 +1,8 @@
 //! macOS process boundary: no Swift, CoreAudio or A2DP dependency enters other targets.
 use plugbay_bt::Action;
-use plugbay_core::{Command, Connection, DeviceId, Form, NoiseControlMode, Snapshot};
+use plugbay_core::{
+    AudioCodec, Command, Connection, DeviceId, Form, NoiseControlMode, Snapshot, TapBinding,
+};
 use serde::Deserialize;
 use std::{
     collections::VecDeque,
@@ -18,6 +20,8 @@ pub struct Request {
     pub device: Option<String>,
     pub mode: Option<String>,
     pub enabled: Option<bool>,
+    pub codec: Option<AudioCodec>,
+    pub binding: Option<TapBinding>,
 }
 impl Request {
     pub fn action(&self, state: &Snapshot) -> Result<Action, String> {
@@ -50,6 +54,28 @@ impl Request {
                 _ => return Err("Неизвестный режим ANC".into()),
             }),
             "game" => Command::Latency(self.enabled.ok_or("Не указан игровой режим")?),
+            "codec" => {
+                let codec = self.codec.ok_or("Не указан кодек")?;
+                if !device
+                    .codec
+                    .as_ref()
+                    .is_some_and(|info| info.available.contains(&codec))
+                {
+                    return Err("Наушники не подтвердили этот кодек".into());
+                }
+                Command::Codec(codec)
+            }
+            "tap" => {
+                let binding = self.binding.ok_or("Не указан жест")?;
+                if !device
+                    .model
+                    .tap_actions(binding.gesture)
+                    .contains(&binding.action)
+                {
+                    return Err("Это действие недоступно для выбранного жеста".into());
+                }
+                Command::TapBinding(binding)
+            }
             _ => return Err("Неизвестное действие Menu Bar".into()),
         };
         if !device.capabilities.supports(command) {
@@ -145,7 +171,7 @@ impl MenuBar {
     pub fn publish(&self, state: &Snapshot, demo: bool, generation: u64) {
         let devices: Vec<_> = state.devices.iter().filter(|d| !matches!(d.model.form(), Form::Watch)).map(|d| {
             let model = plugbay_core::DeviceModel::CATALOG.iter().find(|(_, model)| *model == d.model).map_or("unknown", |(key, _)| *key);
-            serde_json::json!({"id":d.id,"model":model,"name":d.name,"connection":d.connection,"battery":d.battery,"anc":d.anc,"latency":d.latency,"capabilities":d.capabilities})
+            serde_json::json!({"id":d.id,"model":model,"name":d.name,"connection":d.connection,"battery":d.battery,"anc":d.anc,"latency":d.latency,"codec":d.codec,"tap_bindings":d.tap_bindings,"capabilities":d.capabilities})
         }).collect();
         let next = serde_json::json!({"type":"snapshot","generation":generation,"demo":demo,"devices":devices,"error":state.error}).to_string();
         let (lock, changed) = &*self.output;
@@ -180,6 +206,19 @@ impl Drop for MenuBar {
 mod tests {
     use super::*;
     #[test]
+    fn menu_codec_and_taps_reach_the_same_typed_realme_session() {
+        let manager = plugbay_bt::DeviceManager::new(true).unwrap();
+        let parse = |extra: &str| {
+            serde_json::from_str::<Request>(&format!("{{\"request\":1,\"generation\":0,\"device\":\"mock-realme-buds-air-8-pro\",{extra}}}")).unwrap()
+        };
+        assert!(matches!(
+            parse(r#""action":"codec","codec":"lhdc_v5""#).action(&manager.snapshot),
+            Ok(Action::Request(_, Command::Codec(AudioCodec::LhdcV5)))
+        ));
+        assert!(matches!(parse(r#""action":"tap","binding":{"side":"right","gesture":"triple","action":"game_mode"}"#).action(&manager.snapshot), Ok(Action::Request(_, Command::TapBinding(_)))));
+        assert!(parse(r#""action":"tap","binding":{"side":"left","gesture":"double","action":"game_mode"}"#).action(&manager.snapshot).is_err());
+    }
+    #[test]
     fn menu_rejects_unknown_device_and_unsupported_modes() {
         let manager = plugbay_bt::DeviceManager::new(true).unwrap();
         let mut request = Request {
@@ -189,6 +228,8 @@ mod tests {
             device: Some("missing".into()),
             mode: Some("on".into()),
             enabled: None,
+            codec: None,
+            binding: None,
         };
         assert!(request.action(&manager.snapshot).is_err());
         request.device = Some("mock-freebuds".into());

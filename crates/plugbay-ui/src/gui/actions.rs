@@ -9,6 +9,9 @@ enum Control {
     Battery(DeviceId),
     Noise(DeviceId),
     Eq(DeviceId),
+    Latency(DeviceId),
+    Codec(DeviceId),
+    Taps(DeviceId),
     Sync(DeviceId),
     Notification(DeviceId),
     Simulation(DeviceId),
@@ -25,6 +28,9 @@ fn control(action: &Action) -> Option<Control> {
             Command::Battery => Control::Battery(id.clone()),
             Command::Anc(_) | Command::ReadAnc | Command::Tune(_) => Control::Noise(id.clone()),
             Command::Eq(_) | Command::ReadEq => Control::Eq(id.clone()),
+            Command::Latency(_) | Command::ReadLatency => Control::Latency(id.clone()),
+            Command::Codec(_) | Command::ReadCodec => Control::Codec(id.clone()),
+            Command::TapBinding(_) | Command::ReadTapBindings => Control::Taps(id.clone()),
             Command::Sync(_) => Control::Sync(id.clone()),
             Command::Notify(_) => Control::Notification(id.clone()),
             _ => return None,
@@ -90,6 +96,32 @@ mod tests {
         assert!(busy.blocks(&Action::Disconnect(id)));
         busy.begin(&Action::Scan);
         assert!(busy.blocks(&Action::Scan));
+    }
+    #[test]
+    fn realme_writes_reserve_their_readbacks_until_completion() {
+        let mut busy = Pending::default();
+        let id = DeviceId("realme".into());
+        for (write, read) in [
+            (Command::Latency(true), Command::ReadLatency),
+            (
+                Command::Codec(plugbay_core::AudioCodec::LhdcV5),
+                Command::ReadCodec,
+            ),
+            (
+                Command::TapBinding(plugbay_core::TapBinding {
+                    side: plugbay_core::EarbudSide::Left,
+                    gesture: plugbay_core::TapGesture::Triple,
+                    action: plugbay_core::TapAction::GameMode,
+                }),
+                Command::ReadTapBindings,
+            ),
+        ] {
+            let action = Action::Request(id.clone(), write);
+            busy.begin(&action);
+            assert!(busy.blocks(&Action::Request(id.clone(), read)));
+            busy.complete(&action);
+            assert!(!busy.blocks(&Action::Request(id.clone(), read)));
+        }
     }
     #[test]
     fn simulation_reserves_only_its_device_until_completion() {
