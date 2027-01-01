@@ -248,7 +248,10 @@ mod tests {
                 .kind(),
             ErrorKind::TimedOut
         );
-        let flood = Process::new("/usr/bin/yes");
+        // BSD yes can emit tiny writes and hit the time budget on a busy Mac
+        // runner. One block tests the byte limit independently of that rate.
+        let mut flood = Process::new("/bin/dd");
+        flood.args(["if=/dev/zero", &format!("bs={}", MAX_OUTPUT + 1), "count=1"]);
         assert_eq!(
             output(flood, Duration::from_secs(5), &|| Ok(Duration::MAX))
                 .unwrap_err()
