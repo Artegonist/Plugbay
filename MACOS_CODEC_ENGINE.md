@@ -1,8 +1,8 @@
 # macOS Menu Bar и HD-кодеки
 
-Ветка: `feat/macos-menubar-codec-engine`. Требуются macOS 14.2+, Apple Silicon, полный Xcode, Rust ≥ 1.88.
+Ветки: `macos` и `linux` (общая переносимая база). Требуются macOS 14.2+, Apple Silicon, полный Xcode, Rust ≥ 1.88.
 Нативные исходники полностью изолированы в `platform/macos`. Новых зависимостей Cargo нет.
-Linux/Windows и CLI без `gui` не запускают SwiftPM и не линкуют CoreAudio/IOBluetooth.
+Linux и CLI без `gui` не запускают SwiftPM и не линкуют CoreAudio/IOBluetooth.
 
 ## Сборка и запуск
 
@@ -134,19 +134,13 @@ GPU-тест Rust сохранён в `capture` и выполняется на �
 
 ## GitHub Actions
 
-Существующие CI/release сохранены. Только для новой ветки push/PR запускают Ubuntu/Windows
-с `cargo check/test --workspace --no-default-features --locked` и форматированием. Существующие
-дорогие macOS/companion jobs для неё пропускаются; остальные ветки работают как раньше.
+`ci.yml` автоматически проверяет push/PR веток `macos` и `linux`: Ubuntu x86_64/ARM64, fmt, строгий Clippy с BlueZ, workspace tests, переносимый CLI без default features и FMC. Windows-джобов нет.
 
-`macos-codec.yml`: только `workflow_dispatch`, `macos-15`, явная проверка `uname -m = arm64`,
-Rust/GPU/XCTest, сборка arm64, ZIP/DMG/TAR с приложением, HAL и исходниками. Артефакт хранится 14 дней.
-Job разрешён только в `Artegonist/Plugbay` на этой ветке, использует `contents: read`,
-не публикует релизы, не пишет в другие ветки и не устанавливает HAL на runner.
-После добавления определения workflow в default branch через обычное ревью: Actions →
-«macOS Menu Bar and HD codecs (manual)» → выбрать эту ветку → Run workflow. GitHub требует
-наличие определения `workflow_dispatch` в default branch; одного локального коммита или push
-нового файла только в feature-ветку для появления ручной кнопки недостаточно. Default branch
-этой задачей не меняется. Автоматический дорогой запуск не добавлен.
+`macos-codec.yml` автоматически запускается для push/PR в `macos` и допускает `workflow_dispatch`: Apple Silicon `macos-15`, Rust/GPU/XCTest/FMC, сборка arm64, подписи и smoke-check, ZIP/DMG/TAR с приложением, HAL и исходниками. Артефакт хранится 14 дней. Workflow имеет `contents: read`, не устанавливает HAL и не публикует релизы.
+
+`release.yml` собирает macOS arm64 и Linux x86_64/ARM64 по тегу `v*` либо ручному запуску с существующим тегом, затем создаёт draft prerelease. Сам workflow не создаёт теги. Default branch и чужие ветки этой задачей не меняются.
+
+Управление realme использует одну Rust-сессию в окне и Menu Bar: заряд L/R/кейса, ANC, игровой режим, предпочтение LHDC V5/AAC/SBC и double/triple тапы. Предпочтение TL отделено от согласованного кодека HD-движка. Подробности аппаратной проверки: `docs/realme.md`.
 
 ## Источники и лицензии
 

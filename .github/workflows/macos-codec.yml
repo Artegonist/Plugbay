@@ -1,6 +1,10 @@
-name: macOS Menu Bar and HD codecs (manual)
+name: macOS build and tests
 
 on:
+  push:
+    branches: [macos]
+  pull_request:
+    branches: [macos]
   workflow_dispatch:
 
 permissions:
@@ -12,7 +16,6 @@ concurrency:
 
 jobs:
   apple-silicon:
-    if: github.repository == 'Artegonist/Plugbay' && github.ref == 'refs/heads/feat/macos-menubar-codec-engine'
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -29,6 +32,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Backend without native Bluetooth
+        run: cargo test --locked -p plugbay-bt --no-default-features
       - name: All Rust and GPU tests
         run: cargo test --workspace --features plugbay-ui/capture --locked
       - name: macOS XCTest including C99 LHDC encoder

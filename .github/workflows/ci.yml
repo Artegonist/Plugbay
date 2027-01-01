@@ -1,14 +1,10 @@
-name: CI
+name: Linux CI
 
 on:
   push:
-    branches:
-      - dev1
-      - 'feat/**'
+    branches: [macos, linux]
   pull_request:
-    branches:
-      - dev1
-      - 'feat/**'
+    branches: [macos, linux]
   workflow_dispatch:
 
 permissions:
@@ -19,21 +15,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust:
-    if: github.ref != 'refs/heads/feat/macos-menubar-codec-engine' && github.head_ref != 'feat/macos-menubar-codec-engine' && github.base_ref != 'feat/macos-menubar-codec-engine'
-    name: Rust checks (${{ matrix.os }})
+  linux:
+    name: Linux (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - macos-15
-          - ubuntu-24.04
-          - ubuntu-24.04-arm
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install Linux development libraries
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes pkg-config libdbus-1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev libxcb1-dev libxcb-shm0-dev libxcb-render0-dev libxcb-randr0-dev libxcb-xfixes0-dev
@@ -42,52 +36,13 @@ jobs:
           components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy
+      - name: Clippy with native BlueZ
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test workspace
+      - name: Test workspace with native BlueZ
         run: cargo test --workspace --locked
-      - name: Test backend without platform Bluetooth
+      - name: Test backend without native Bluetooth
         run: cargo test --locked -p plugbay-bt --no-default-features
-
-  apple-companion:
-    if: github.ref != 'refs/heads/feat/macos-menubar-codec-engine' && github.head_ref != 'feat/macos-menubar-codec-engine' && github.base_ref != 'feat/macos-menubar-codec-engine'
-    name: Experimental iOS companion
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Test shared Swift contract
-        run: swift test --package-path mobile/apple --scratch-path dist/swift-tests
-      - name: Test FMC integration installer
-        run: python3 -m unittest discover -s integrations/fmc/tests
-      - name: Build iOS app without signing
-        run: >-
-          xcodebuild -quiet
-          -project mobile/ios/PlugbayCompanion.xcodeproj
-          -scheme PlugbayCompanion
-          -configuration Debug
-          -sdk iphonesimulator
-          -destination 'generic/platform=iOS Simulator'
-          -derivedDataPath dist/ios-build
-          CODE_SIGNING_ALLOWED=NO build
-
-  core-portability:
-    name: Core without native dependencies (${{ matrix.os }})
-    if: github.ref == 'refs/heads/feat/macos-menubar-codec-engine' || github.head_ref == 'feat/macos-menubar-codec-engine' || github.base_ref == 'feat/macos-menubar-codec-engine'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.88
-        with:
-          components: rustfmt, clippy
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Check portable workspace
-        run: cargo check --workspace --no-default-features --locked
-      - name: Test portable workspace
+      - name: Test portable CLI and core without GUI
         run: cargo test --workspace --no-default-features --locked
+      - name: FMC installer contract
+        run: python3 -B -m unittest discover -s integrations/fmc/tests
