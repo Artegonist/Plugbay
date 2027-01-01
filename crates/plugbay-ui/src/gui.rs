@@ -59,7 +59,9 @@ enum Message {
     #[cfg(target_os = "macos")]
     Menu(crate::macos::Request),
     #[cfg(target_os = "macos")]
-    MenuCompleted(u64, u64, Option<String>),
+    MenuCompleted(u64, u64, bool, Option<String>),
+    #[cfg(target_os = "macos")]
+    CopyAudioDriverCommand,
     Phone(phone::Event),
     Grab(Point),
     Drag(Point),
@@ -103,6 +105,8 @@ enum Message {
 struct App {
     #[cfg(target_os = "macos")]
     menu: Option<crate::macos::MenuBar>,
+    #[cfg(target_os = "macos")]
+    audio_owned: bool,
     phone: phone::State,
     visuals: Visuals,
     pending: Pending,
@@ -241,6 +245,8 @@ impl App {
         let mut app = Self {
             #[cfg(target_os = "macos")]
             menu,
+            #[cfg(target_os = "macos")]
+            audio_owned: false,
             phone: if demo {
                 phone::State::demo()
             } else {
@@ -377,6 +383,10 @@ impl App {
                     }
                     return Task::none();
                 }
+                if request.action == "audio_owner" {
+                    self.audio_owned = request.enabled.unwrap_or(true);
+                    return Task::none();
+                }
                 if request.action == "open" {
                     if let Some(menu) = &self.menu {
                         menu.reply(request.request, None);
@@ -385,9 +395,22 @@ impl App {
                 }
                 let action = request
                     .action(&self.state)
+                    .and_then(|action| {
+                        crate::macos::audio::validate_codec_action(
+                            &action,
+                            &self.state,
+                            self.demo,
+                            self.audio_owned,
+                        )?;
+                        Ok(action)
+                    })
                     .and_then(|action| self.hub.send(action).map_err(|error| error.to_string()));
                 match action {
                     Ok(done) => {
+                        let releasing = request.action == "release";
+                        if releasing {
+                            self.audio_owned = true;
+                        }
                         return Task::perform(
                             async move {
                                 match done.await {
@@ -397,7 +420,12 @@ impl App {
                                 }
                             },
                             move |error| {
-                                Message::MenuCompleted(request.generation, request.request, error)
+                                Message::MenuCompleted(
+                                    request.generation,
+                                    request.request,
+                                    releasing,
+                                    error,
+                                )
                             },
                         );
                     }
@@ -409,7 +437,10 @@ impl App {
                 }
             }
             #[cfg(target_os = "macos")]
-            Message::MenuCompleted(generation, request, error) => {
+            Message::MenuCompleted(generation, request, releasing, error) => {
+                if releasing && error.is_some() {
+                    self.audio_owned = false;
+                }
                 if let Some(menu) = &self.menu {
                     menu.reply(
                         request,
@@ -421,6 +452,10 @@ impl App {
                     );
                 }
                 return self.update(Message::Changed(self.generation));
+            }
+            #[cfg(target_os = "macos")]
+            Message::CopyAudioDriverCommand => {
+                return iced::clipboard::write(crate::macos::audio::INSTALL_COMMAND.to_owned());
             }
             Message::Phone(event) => return self.update_phone(event),
             #[cfg(feature = "capture")]
@@ -642,6 +677,16 @@ impl App {
                 }
             }
             Message::Do(action) => {
+                #[cfg(target_os = "macos")]
+                if let Err(error) = crate::macos::audio::validate_codec_action(
+                    &action,
+                    &self.state,
+                    self.demo,
+                    self.audio_owned,
+                ) {
+                    self.notice = Some(error);
+                    return Task::none();
+                }
                 if self.pending.blocks(&action) {
                     return Task::none();
                 }

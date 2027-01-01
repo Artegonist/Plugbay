@@ -35,6 +35,11 @@ codesign --force --sign - "$APP/Contents/Resources/PlugbayAudio.driver"
 codesign --force --sign - "$APP"
 xattr -cr "$APP"
 
+if [ "${APP_ONLY:-0}" = 1 ]; then
+    printf 'Created signed macOS app bundle in %s\n' "$APP"
+    exit 0
+fi
+
 mkdir -p "$OUTPUT_DIR"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUTPUT_DIR/Plugbay-$VERSION-macos-aarch64.zip"
 hdiutil create -fs HFS+ -volname "Plugbay $VERSION" -srcfolder "$APP" -ov -format UDZO "$OUTPUT_DIR/Plugbay-$VERSION-macos-aarch64.dmg"

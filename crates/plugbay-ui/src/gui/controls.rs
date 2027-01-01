@@ -64,6 +64,20 @@ impl App {
                     busy,
                 ));
                 section = section.push(txt("Смена кодека может переподключить наушники. Для потока LHDC V5 нужна поддержка аудиосистемы.", 11, p.muted));
+                #[cfg(target_os = "macos")]
+                if !self.demo {
+                    use crate::macos::audio::{DriverStatus, driver_status};
+                    let status = driver_status();
+                    if let Some(help) = status.help() {
+                        section = section.push(txt(help, 11, p.muted));
+                        if status == DriverStatus::Missing {
+                            section = section.push(
+                                button(txt("Скопировать команду установки драйвера", 11, p.text))
+                                    .on_press(Message::CopyAudioDriverCommand),
+                            );
+                        }
+                    }
+                }
             } else {
                 section = section.push(txt(
                     "Кодек ещё не прочитан. Обновите данные устройства.",

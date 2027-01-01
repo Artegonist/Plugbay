@@ -2,6 +2,18 @@ import XCTest
 @testable import PlugbayMenuCore
 
 final class CodecPolicyTests: XCTestCase {
+    @MainActor func testMissingOrUnloadedHALNeverStartsTakeover() {
+        for installed in [false, true] {
+            let engine = CodecEngine(driverLoaded: { false }, driverInstalled: { installed })
+            XCTAssertFalse(engine.requireAudioDriver())
+            engine.choose(.lhdcV5)
+            XCTAssertEqual(engine.phase, .system)
+            XCTAssertEqual(engine.requested, .system)
+            XCTAssertFalse(engine.ownsAudio)
+            XCTAssertNotNil(engine.message)
+            if installed { XCTAssertTrue(engine.message?.contains("Перезагрузите") == true) }
+        }
+    }
     func testRealmeSnapshotExposesCodecAndTapReadbacks() throws {
         let json = #"{"type":"snapshot","devices":[{"id":"fixture","model":"realme-buds-air-8-pro","name":"realme Buds Air 8 Pro","connection":"connected","anc":"off","latency":false,"codec":{"current":"aac","available":["sbc","aac","lhdc_v5"]},"tap_bindings":[{"side":"left","gesture":"triple","action":"game_mode"}],"capabilities":{"anc":true,"low_latency":true,"codec":true,"tap_bindings":true},"battery":{"left":100,"right":100,"case":80,"status":{"left":{"stale":false},"right":{"stale":false},"case":{"stale":true}}}}]}"#
         let snapshot = try JSONDecoder().decode(MenuSnapshot.self, from: Data(json.utf8))

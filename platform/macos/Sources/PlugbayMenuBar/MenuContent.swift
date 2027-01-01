@@ -185,6 +185,16 @@ struct MenuContent: View {
                 Image(systemName: engine.active == nil ? "mic.fill" : "waveform.path")
                 Text(audioStatus)
             }.font(.system(size: 10)).foregroundStyle(Ink.muted).monospacedDigit()
+            if !state.demo && !engine.audioDriverReady {
+                Text(engine.audioDriverInstalled ? "Драйвер установлен. Перезагрузите Mac для загрузки CoreAudio." : "Для LHDC V5 установите аудиодрайвер и перезагрузите Mac.")
+                    .font(.system(size: 10)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                if !engine.audioDriverInstalled {
+                    Button("Скопировать команду установки драйвера") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(CodecEngine.installDriverCommand, forType: .string)
+                    }.buttonStyle(.link).font(.system(size: 11))
+                }
+            }
             if engine.available == [.system] {
                 Button("Проверить A2DP-кодеки…") { state.probe() }
                     .buttonStyle(.link).font(.system(size: 11)).foregroundStyle(Ink.blue)
@@ -207,7 +217,7 @@ struct MenuContent: View {
                 }
             }.pickerStyle(.segmented)
                 .disabled(state.busy || engine.ownsAudio || !device.connected || device.capabilities.codec != true)
-            Text("Наушники могут переподключиться. Для аудиопотока LHDC V5 на Mac включите HD-аудио ниже.")
+            Text("При смене профиля наушники могут ненадолго переподключиться; управление восстановится автоматически. Для потока LHDC V5 включите HD-аудио ниже.")
                 .font(.system(size: 10)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
         }.padding(14).background(Ink.surface, in: RoundedRectangle(cornerRadius: 14))
     }

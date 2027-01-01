@@ -31,8 +31,10 @@ public final class MenuState: ObservableObject {
             DispatchQueue.main.async { self?.receive(snapshot) }
         }
         input?.start()
-        engineChanges = engine.$phase.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] phase in
-            guard let self, self.reconnectControls, !self.busy, !self.demo,
+        engineChanges = engine.$phase.removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] phase in
+            guard let self else { return }
+            self.publishAudioOwnership()
+            guard self.reconnectControls, !self.busy, !self.demo,
                   phase == .system || phase == .streaming else { return }
             self.reconnectControls = false
             self.send("connect")
@@ -83,6 +85,10 @@ public final class MenuState: ObservableObject {
     }
 
     public func send(_ action: String, mode: NoiseMode? = nil, enabled: Bool? = nil, codec: HeadsetCodec? = nil, binding: MenuTapBinding? = nil, completion: (() -> Void)? = nil) {
+        if codec == .lhdcV5, selected?.codec?.current != .lhdcV5, !demo {
+            error = nil
+            guard engine.requireAudioDriver() else { return }
+        }
         guard let request = requests.begin() else { return }
         self.completion = completion
         busy = true; error = nil
@@ -111,11 +117,12 @@ public final class MenuState: ObservableObject {
 
     /// Release only the Rust RFCOMM session before a takeover; the A2DP stack then owns its link.
     public func probe() {
-        guard !demo, !busy, !engine.ownsAudio else { return }
+        guard !demo, !busy, !engine.ownsAudio, engine.requireAudioDriver() else { return }
         send("release") { [weak self] in
             guard let self else { return }
             self.reconnectControls = true
             self.engine.probe()
+            self.publishAudioOwnership()
             if !self.engine.ownsAudio {
                 self.reconnectControls = false
                 self.send("connect")
@@ -126,15 +133,24 @@ public final class MenuState: ObservableObject {
     public func choose(_ codec: AudioCodec) {
         if !codec.isHD { engine.stop(); return }
         guard !demo else { return }
+        guard engine.requireAudioDriver() else { return }
         if engine.ownsAudio { engine.choose(codec); return }
         send("release") { [weak self] in
             guard let self else { return }
             self.reconnectControls = true
             self.engine.choose(codec)
+            self.publishAudioOwnership()
             if !self.engine.ownsAudio {
                 self.reconnectControls = false
                 self.send("connect")
             }
+        }
+    }
+
+    private func publishAudioOwnership() {
+        let payload: [String: Any] = ["request": 0, "generation": generation, "action": "audio_owner", "enabled": engine.ownsAudio]
+        if let data = try? JSONSerialization.data(withJSONObject: payload) {
+            try? FileHandle.standardOutput.write(contentsOf: data + Data([10]))
         }
     }
 

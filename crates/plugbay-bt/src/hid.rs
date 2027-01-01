@@ -248,10 +248,15 @@ mod tests {
                 .kind(),
             ErrorKind::TimedOut
         );
-        // BSD yes can emit tiny writes and hit the time budget on a busy Mac
-        // runner. One block tests the byte limit independently of that rate.
+        // Keep each BSD dd write below the Unix socket's send-buffer size.
+        // A single >1 MiB write can block before delivering any bytes on macOS.
+        // Block-sized writes still cross the limit by exactly one block.
         let mut flood = Process::new("/bin/dd");
-        flood.args(["if=/dev/zero", &format!("bs={}", MAX_OUTPUT + 1), "count=1"]);
+        flood.args([
+            "if=/dev/zero",
+            "bs=8192",
+            &format!("count={}", MAX_OUTPUT / 8192 + 1),
+        ]);
         assert_eq!(
             output(flood, Duration::from_secs(5), &|| Ok(Duration::MAX))
                 .unwrap_err()

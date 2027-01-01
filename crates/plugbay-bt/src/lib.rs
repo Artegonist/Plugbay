@@ -577,7 +577,7 @@ impl DeviceManager {
             self.disconnect(&id)?;
             self.snapshot.log(Event::Setting {
                 id,
-                label: "Выбор кодека принят; подключите наушники снова".into(),
+                label: "Выбор кодека принят; ждём переподключения наушников".into(),
             });
             return Ok(());
         }
@@ -821,7 +821,13 @@ impl DeviceManager {
         match action {
             Action::Connect(id) => self.connect(&id, publish),
             Action::Disconnect(id) => self.disconnect(&id),
-            Action::Request(id, op) => self.request(id, op),
+            Action::Request(id, op) => {
+                self.request(id.clone(), op)?;
+                if matches!(op, Command::Codec(_)) && !self.sessions.contains_key(&id) {
+                    self.reconnect_after_codec(&id, publish)?;
+                }
+                Ok(())
+            }
             Action::Level(id, index, level) => {
                 let Link::Virtual(peer) = &mut self.session(&id)?.link else {
                     return Err(io::ErrorKind::Unsupported.into());
@@ -940,6 +946,36 @@ impl DeviceManager {
                 error.map_or(Ok(()), Err)
             }
         }
+    }
+
+    fn reconnect_after_codec(&mut self, id: &DeviceId, publish: &impl Fn(&Snapshot)) -> Result<()> {
+        // The firmware acknowledged the SET before restarting its Bluetooth
+        // profile. Reopen/read only; never replay a codec write on any failure.
+        self.device(id)?.connection = Connection::Connecting;
+        publish(&self.snapshot);
+        let result = (|| {
+            let mut last = io::ErrorKind::NotConnected.into();
+            for seconds in [2, 3] {
+                if !self.demo {
+                    let delay = Duration::from_secs(seconds);
+                    if let Some(attempt) = &self.cancellation {
+                        attempt.wait(delay);
+                    } else {
+                        std::thread::sleep(delay);
+                    }
+                }
+                Cancellation::check(self.cancellation.as_deref())?;
+                match self.connect(id, publish) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => last = error,
+                }
+            }
+            Err(last)
+        })();
+        if result.is_err() {
+            self.device(id)?.connection = Connection::Disconnected;
+        }
+        result
     }
 }
 
@@ -1599,7 +1635,7 @@ mod tests {
     }
 
     #[test]
-    fn realme_controls_flow_through_sessions_and_codec_restart_invalidates_live_state() {
+    fn realme_controls_reconnect_after_codec_restart_and_trust_readback() {
         use plugbay_core::{AudioCodec, EarbudSide, TapAction, TapBinding, TapGesture};
         let mut hub = DeviceManager::new(true).unwrap();
         let id = DeviceId("mock-realme-buds-air-8-pro".into());
@@ -1643,24 +1679,31 @@ mod tests {
         let d = hub.device(&id).unwrap();
         assert_eq!(d.battery.case, battery.case);
         assert!(d.battery.status.case.stale);
-        hub.apply(Action::Request(
-            id.clone(),
-            Command::Codec(AudioCodec::LhdcV5),
-        ))
+        let progress = std::cell::RefCell::new(Vec::new());
+        hub.apply_with_progress(
+            Action::Request(id.clone(), Command::Codec(AudioCodec::LhdcV5)),
+            |snapshot| progress.borrow_mut().push(snapshot.clone()),
+        )
         .unwrap();
-        assert!(!hub.sessions.contains_key(&id));
+        assert!(hub.sessions.contains_key(&id));
         let d = hub.device(&id).unwrap();
-        assert_eq!(d.connection, Connection::Disconnected);
-        assert!(d.codec.is_none() && d.latency.is_none() && d.tap_bindings.is_none());
+        assert_eq!(d.connection, Connection::Connected);
+        assert!(d.codec.is_some() && d.latency.is_some() && d.tap_bindings.is_some());
         assert_eq!(d.battery.left, battery.left);
-        assert!(d.battery.status.left.stale);
+        assert!(!d.battery.status.left.stale);
+        assert!(
+            progress
+                .borrow()
+                .iter()
+                .any(|snapshot| snapshot.devices.iter().any(|d| d.id == id
+                    && d.connection == Connection::Connecting
+                    && d.codec.is_none()
+                    && d.latency.is_none()
+                    && d.tap_bindings.is_none()
+                    && d.battery.status.left.stale))
+        );
         assert!(hub.sessions.contains_key(&other));
-        assert!(matches!(
-            hub.snapshot.activity[0].event,
-            Event::Setting { .. }
-        ));
         // A fresh simulated link reports AAC: reconnect must trust that reading, not the last SET.
-        hub.apply(Action::Connect(id.clone())).unwrap();
         assert_eq!(
             hub.device(&id).unwrap().codec.as_ref().unwrap().current,
             AudioCodec::Aac

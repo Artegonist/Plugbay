@@ -11,6 +11,10 @@ default-run = "plugbay"
 name = "plugbay"
 path = "src/main.rs"
 
+[[example]]
+name = "macos_codec_cycle"
+required-features = ["gui"]
+
 [features]
 default = ["gui"]
 capture = ["gui"]

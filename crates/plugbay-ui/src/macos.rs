@@ -1,4 +1,5 @@
 //! macOS process boundary: no Swift, CoreAudio or A2DP dependency enters other targets.
+pub mod audio;
 use plugbay_bt::Action;
 use plugbay_core::{
     AudioCodec, Command, Connection, DeviceId, Form, NoiseControlMode, Snapshot, TapBinding,

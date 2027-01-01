@@ -20,7 +20,7 @@ public final class CodecEngine: ObservableObject {
     @Published public private(set) var selectedBitrate = 400
     @Published public private(set) var selectedRate: Double = 48000
     public var busy: Bool { phase == .probing || phase == .starting || phase == .stopping }
-    public var ownsAudio: Bool { controller != nil || probeSource != nil || phase == .stopping }
+    public var ownsAudio: Bool { controller != nil || probeSource != nil || phase == .starting || phase == .stopping }
     private var controller: StreamController?
     private var probeSource: A2DPSource?
     private var remote: [RemoteCodec] = []
@@ -35,8 +35,21 @@ public final class CodecEngine: ObservableObject {
     private var timeout: DispatchWorkItem?
     private var stoppingCompletions: [() -> Void] = []
     private let microphone = MicrophoneWatcher()
+    private let driverLoaded: () -> Bool
+    private let driverInstalled: () -> Bool
+    public var audioDriverReady: Bool { driverLoaded() }
+    public var audioDriverInstalled: Bool { driverInstalled() }
+    public static let installDriverCommand = "sudo sh \"/Applications/Plugbay.app/Contents/Resources/install-audio-driver.sh\" \"/Applications/Plugbay.app\""
 
-    public init() {
+    public convenience init() {
+        self.init(driverLoaded: { AudioOutput.driverLoaded }, driverInstalled: {
+            FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/PlugbayAudio.driver")
+        })
+    }
+
+    init(driverLoaded: @escaping () -> Bool, driverInstalled: @escaping () -> Bool) {
+        self.driverLoaded = driverLoaded
+        self.driverInstalled = driverInstalled
         // stdout is reserved for the parent protocol. The engine log stays on stderr.
         BBLogSetSink { line in
             if let data = (line + "\n").data(using: .utf8) { try? FileHandle.standardError.write(contentsOf: data) }
@@ -89,6 +102,7 @@ public final class CodecEngine: ObservableObject {
 
     public func choose(_ codec: AudioCodec, bitrate: Int? = nil, sampleRate: Double? = nil) {
         if codec == .system || !codec.isHD { stop(); return }
+        guard requireAudioDriver() else { return }
         guard !busy, available.contains(codec), let deviceID,
               let device = IOBluetoothDevice(addressString: deviceID), device.isPaired() else { return }
         let caps = remote.filter { $0.codec?.rawValue == codec.rawValue }
@@ -121,9 +135,19 @@ public final class CodecEngine: ObservableObject {
             readStats() // Encoder-only changes do not emit a new link-status event.
             return
         }
-        guard AudioOutput.device(uid: "local.plugbay.audio") != nil || driverInstalled else {
-            message = "Установите Plugbay Audio.driver по инструкции MACOS_CODEC_ENGINE.md"
+        // Check actual HAL publication before StreamController can seize A2DP.
+        // An installed but unloaded (or incompatible) bundle is not sufficient.
+        epoch += 1
+        let current = epoch
+        phase = .starting
+        VirtualDeviceKeepAlive.start()
+        let published = VirtualDeviceKeepAlive.wait(forDevice: 2)
+        guard epoch == current, phase == .starting else { return }
+        guard published else {
+            VirtualDeviceKeepAlive.stop()
+            message = "CoreAudio не опубликовал Plugbay Audio. Перезагрузите Mac; Bluetooth-соединение сохранено."
             requested = .system
+            phase = .system
             return
         }
         oldOutput = AudioOutput.defaultOutput.flatMap(AudioOutput.uid(of:))
@@ -132,9 +156,6 @@ public final class CodecEngine: ObservableObject {
         capturedRunningInput = false
         phase = .starting
         message = "Согласуем \(codec.title)…"
-        epoch += 1
-        let current = epoch
-        VirtualDeviceKeepAlive.start()
         let stream = StreamController(device: device, virtualDevice: true)
         controller = stream
         stream.desiredSampleRate = selectedRate
@@ -168,7 +189,13 @@ public final class CodecEngine: ObservableObject {
         stream.connectNow()
     }
 
-    private var driverInstalled: Bool { FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/PlugbayAudio.driver") }
+    @discardableResult public func requireAudioDriver() -> Bool {
+        guard !driverLoaded() else { return true }
+        message = driverInstalled()
+            ? "Драйвер Plugbay установлен, но не загружен CoreAudio. Перезагрузите Mac перед выбором LHDC V5. Bluetooth-соединение сохранено."
+            : "Для HD-аудио установите драйвер Plugbay и перезагрузите Mac. Bluetooth-соединение сохранено."
+        return false
+    }
 
     private func options() -> CodecOptions {
         let result = CodecOptions()
@@ -241,7 +268,7 @@ public final class CodecEngine: ObservableObject {
             _ = probeSource.handToSystem(withReason: "Plugbay: cancel probe and return to macOS")
             return
         }
-        guard let controller else { phase = .system; completion(); return }
+        guard let controller else { finishedStop(); completion(); return }
         phase = .stopping
         stoppingCompletions.append(completion)
         _ = controller.handToSystem(withReason: "Plugbay: return to macOS for native audio and calls")

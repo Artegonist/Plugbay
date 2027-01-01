@@ -7,6 +7,20 @@ import Foundation
 enum AudioOutput {
     private static let previousOutputKey = "PreviousOutputUID"
 
+    static var driverLoaded: Bool {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateBundleIDToPlugIn,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var bundle = "local.plugbay.audio.driver" as CFString
+        var plugin = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = withUnsafePointer(to: &bundle) {
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                UInt32(MemoryLayout<CFString>.size), $0, &size, &plugin)
+        }
+        address.mSelector = UInt32(kBBPropertyClientAlive)
+        return status == noErr && plugin != kAudioObjectUnknown && AudioObjectHasProperty(plugin, &address)
+    }
+
     static func property<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ initial: T,
                             scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> T? {
         var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
