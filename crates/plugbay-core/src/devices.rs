@@ -11,6 +11,7 @@ pub enum Protocol {
     GalaxyNew,
     Soundcore,
     HeyMelody,
+    Realme,
     Rcsp,
     EarFun,
     Bose,
@@ -75,6 +76,7 @@ devices! {
     NothingEarA, "ear-a", "Nothing Ear (a)", Buds, NtLink("B162");
     NothingEar2024, "ear", "Nothing Ear", Buds, NtLink("B171");
     RedmiBuds8Pro, "redmi-buds-8-pro", "REDMI Buds 8 Pro", Buds, Rcsp;
+    RealmeBudsAir8Pro, "realme-buds-air-8-pro", "realme Buds Air 8 Pro", Buds, Realme;
 
     CmfBuds, "cmf-buds", "CMF Buds", Buds, NtLink("B168");
     CmfBudsPro, "cmf-pro", "CMF Buds Pro", Buds, NtLink("B163");
@@ -211,6 +213,8 @@ pub struct DeviceCapabilities {
     pub equalizer: bool,
     pub ultra_bass: bool,
     pub low_latency: bool,
+    pub codec: bool,
+    pub tap_bindings: bool,
     pub watch: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -235,6 +239,11 @@ pub enum Command {
     Eq(Equalizer),
     Bass(bool),
     Latency(bool),
+    ReadLatency,
+    ReadCodec,
+    Codec(super::AudioCodec),
+    ReadTapBindings,
+    TapBinding(super::TapBinding),
     Sync([u8; 8]),
     Notify(u32),
 }
@@ -262,6 +271,10 @@ pub enum Report {
     Eq(Equalizer),
     Bass(bool),
     Latency(bool),
+    Codec(super::CodecInfo),
+    /// The SET was acknowledged; the buds restart. Read state on a fresh session.
+    CodecPending(super::AudioCodec),
+    TapBindings(Vec<super::TapBinding>),
     Ack,
 }
 impl DeviceCapabilities {
@@ -282,7 +295,9 @@ impl DeviceCapabilities {
             }
             ReadEq | Eq(_) => self.equalizer,
             Bass(_) => self.ultra_bass,
-            Latency(_) => self.low_latency,
+            ReadLatency | Latency(_) => self.low_latency,
+            ReadCodec | Codec(_) => self.codec,
+            ReadTapBindings | TapBinding(_) => self.tap_bindings,
             Sync(_) | Notify(_) => self.watch,
         }
     }

@@ -180,6 +180,8 @@ mod tests {
             eq: None,
             bass: None,
             latency: None,
+            codec: None,
+            tap_bindings: None,
             last_sync: None,
         }
     }

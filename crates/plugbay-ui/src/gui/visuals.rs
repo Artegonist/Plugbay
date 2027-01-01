@@ -507,6 +507,8 @@ mod tests {
             eq: None,
             bass: None,
             latency: None,
+            codec: None,
+            tap_bindings: None,
             capabilities: Default::default(),
             last_sync: None,
         }

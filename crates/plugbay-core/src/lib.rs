@@ -8,6 +8,8 @@ pub struct DeviceId(pub String);
 
 mod devices;
 pub use devices::*;
+mod controls;
+pub use controls::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NoiseControlMode {
@@ -134,6 +136,10 @@ pub struct DeviceState {
     pub eq: Option<Equalizer>,
     pub bass: Option<bool>,
     pub latency: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<CodecInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tap_bindings: Option<Vec<TapBinding>>,
     pub name: String,
     pub capabilities: DeviceCapabilities,
     pub last_sync: Option<u64>,

@@ -37,6 +37,7 @@ pub fn identify(name: &str) -> Option<Model> {
         "nothing ear (2024)" => "nothing ear",
         "soundcore q30" => "soundcore life q30",
         "xiaomi redmi buds 8 pro" | "redmi-buds-8-pro" | "redmi buds 8pro" => "redmi buds 8 pro",
+        "realme buds air8 pro" => "realme buds air 8 pro",
         "荣耀earbuds s2" => "honor earbuds s2",
         "荣耀earbuds x10 pro" => "honor earbuds x10 pro",
         n if n.starts_with("cmf watch pro 2-") || n.starts_with("cmf watch pro 2 ") => {
@@ -81,6 +82,7 @@ pub fn serial_service(model: Model) -> Result<u128> {
             .service
             .ok_or(std::io::ErrorKind::Unsupported.into()),
         Protocol::HeyMelody => Ok(0x0000079a_d102_11e1_9b23_00025b00a5a5),
+        Protocol::Realme => Ok(plugbay_protocols::realme::SERVICE),
         Protocol::Rcsp => Ok(0x0000fd2d_0000_1000_8000_00805f9b34fb),
         Protocol::EarFun => Ok(0x00001101_0000_1000_8000_00805f9b34fb),
         _ => Err(std::io::ErrorKind::Unsupported.into()),
@@ -205,6 +207,9 @@ impl Frames {
 
 // The transport owns buffering; the length calculation never reads beyond a header.
 fn frame_size(protocol: Protocol, b: &[u8], searched: usize) -> Result<Option<usize>> {
+    if protocol == Protocol::Realme {
+        return plugbay_protocols::realme::frame_size(b);
+    }
     if matches!(protocol, Protocol::MdrV1 | Protocol::MdrV2) {
         check(b.is_empty() || b[0] == 0x3e)?;
         if let Some(pos) = b

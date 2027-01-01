@@ -156,6 +156,10 @@ impl Session {
             Protocol::HeyMelody | Protocol::Rcsp | Protocol::EarFun => {
                 Box::new(plugbay_protocols::earbuds::Earbuds::new(model)?)
             }
+            Protocol::Realme => {
+                step("Чтение функций realme Link");
+                Box::new(plugbay_protocols::realme::Buds::open(model, &mut exchange)?)
+            }
             Protocol::Bose => Box::new(plugbay_protocols::bose::Bmap::open(model, &mut exchange)?),
             Protocol::Jbl | Protocol::Tozo => Box::new(plugbay_protocols::gatt::Headphones::open(
                 model,
@@ -312,6 +316,8 @@ impl DeviceManager {
             eq: None,
             bass: None,
             latency: None,
+            codec: None,
+            tap_bindings: None,
             capabilities: Default::default(),
             last_sync: None,
         });
@@ -458,9 +464,19 @@ impl DeviceManager {
         let mut anc = None;
         let mut noise_tuning = None;
         let mut eq = None;
+        let mut latency = None;
+        let mut codec = None;
+        let mut tap_bindings = None;
         for (enabled, op, name) in [
             (caps.anc, Command::ReadAnc, "Чтение режима шумоподавления"),
             (caps.equalizer, Command::ReadEq, "Чтение эквалайзера"),
+            (
+                caps.low_latency,
+                Command::ReadLatency,
+                "Чтение игрового режима",
+            ),
+            (caps.codec, Command::ReadCodec, "Чтение кодека"),
+            (caps.tap_bindings, Command::ReadTapBindings, "Чтение жестов"),
         ] {
             if !enabled {
                 continue;
@@ -474,6 +490,9 @@ impl DeviceManager {
                     noise_tuning = Some(tuning);
                 }
                 Ok(Report::Eq(preset)) => eq = Some(preset),
+                Ok(Report::Latency(enabled)) => latency = Some(enabled),
+                Ok(Report::Codec(info)) => codec = Some(info),
+                Ok(Report::TapBindings(bindings)) => tap_bindings = Some(bindings),
                 // An optional setting can time out on firmware that still reports battery.
                 Err(error) if !error.link_lost() => step(&format!("{name}: {}", error.message())),
                 Err(error) => return Err(error),
@@ -490,6 +509,9 @@ impl DeviceManager {
         d.anc = anc;
         d.noise_tuning = noise_tuning;
         d.eq = eq;
+        d.latency = latency;
+        d.codec = codec;
+        d.tap_bindings = tap_bindings;
         self.remember_battery(id)?;
         self.sessions.insert(id.clone(), session);
         self.snapshot.log(Event::Battery {
@@ -513,6 +535,9 @@ impl DeviceManager {
         d.anc = None;
         d.noise_tuning = None;
         d.eq = None;
+        d.latency = None;
+        d.codec = None;
+        d.tap_bindings = None;
         // Keep the same last_known values across scans, even without a disk cache.
         let battery = d.battery.clone();
         let model = d.model;
@@ -543,6 +568,14 @@ impl DeviceManager {
             }
             r => r?,
         };
+        if let Report::CodecPending(_) = report {
+            self.disconnect(&id)?;
+            self.snapshot.log(Event::Setting {
+                id,
+                label: "Выбор кодека принят; подключите наушники снова".into(),
+            });
+            return Ok(());
+        }
         let d = self.device(&id)?;
         d.last_sync = Some(now());
         let event = match report {
@@ -587,6 +620,35 @@ impl DeviceManager {
                 Event::Setting {
                     id,
                     label: "Эквалайзер обновлён".into(),
+                }
+            }
+            Report::Latency(enabled) => {
+                if d.latency.replace(enabled) == Some(enabled) {
+                    return Ok(());
+                }
+                Event::Setting {
+                    id,
+                    label: "Игровой режим обновлён".into(),
+                }
+            }
+            Report::Codec(info) => {
+                if d.codec.as_ref() == Some(&info) {
+                    return Ok(());
+                }
+                d.codec = Some(info);
+                Event::Setting {
+                    id,
+                    label: "Кодек обновлён".into(),
+                }
+            }
+            Report::TapBindings(bindings) => {
+                if d.tap_bindings.as_ref() == Some(&bindings) {
+                    return Ok(());
+                }
+                d.tap_bindings = Some(bindings);
+                Event::Setting {
+                    id,
+                    label: "Жесты обновлены".into(),
                 }
             }
             Report::Ack => Event::Setting {
@@ -835,7 +897,13 @@ impl DeviceManager {
                         continue;
                     }
                     let caps = self.device(&id)?.capabilities;
-                    for op in [Command::ReadAnc, Command::ReadEq] {
+                    for op in [
+                        Command::ReadAnc,
+                        Command::ReadEq,
+                        Command::ReadLatency,
+                        Command::ReadCodec,
+                        Command::ReadTapBindings,
+                    ] {
                         if caps.supports(op)
                             && let Err(e) = self.request(id.clone(), op)
                         {

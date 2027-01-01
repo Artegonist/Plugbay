@@ -7,6 +7,7 @@ pub mod galaxy;
 pub mod gatt;
 pub mod huawei_freebuds;
 pub mod nothing_cmf_buds;
+pub mod realme;
 pub mod sony;
 pub mod soundcore;
 pub use drivers::{DeviceDriver, Transport};

@@ -2,7 +2,7 @@
 use plugbay_core::{DeviceModel, Equalizer, NoiseControlMode as Mode, Protocol};
 use plugbay_protocols::{
     Result, Transport, check, cmf_watch as w, drivers::*, galaxy as g, huawei_freebuds as h,
-    invalid, nothing_cmf_buds as c, sony, soundcore as sc,
+    invalid, nothing_cmf_buds as c, realme, sony, soundcore as sc,
 };
 use std::{collections::VecDeque, io};
 
@@ -38,6 +38,9 @@ pub struct MockTransport {
     queue: VecDeque<Vec<u8>>,
     sony_seq: u8,
     next_read: Option<MockScenario>,
+    game_mode: bool,
+    codec: u8,
+    taps: [[u8; 4]; 4],
 }
 impl MockTransport {
     pub fn new(model: DeviceModel, levels: [u8; 3]) -> Self {
@@ -60,6 +63,9 @@ impl MockTransport {
             queue: VecDeque::new(),
             sony_seq: 0,
             next_read: None,
+            game_mode: false,
+            codec: 2,
+            taps: [[1, 1, 2, 1], [1, 1, 3, 5], [2, 1, 2, 6], [2, 1, 3, 17]],
         }
     }
     pub fn simulate_next_read(&mut self, scenario: MockScenario) {
@@ -340,6 +346,44 @@ impl MockTransport {
             _ => return Err(invalid()),
         })
     }
+    fn realme(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        let packet = realme::Decoder::default()
+            .decode(data)?
+            .ok_or_else(invalid)?;
+        let [l, r, c] = self.levels;
+        let mut payload = vec![0];
+        match (packet.cmd, packet.payload.as_slice()) {
+            (realme::INFO, []) => payload.extend([0x8a, 1, 2, 0, 0x20]),
+            (realme::BATTERY, []) => payload.extend([3, 1, l, 2, r, 3, c]),
+            (realme::ANC, [1, 1]) => payload.extend([1, 1, realme::anc_value(self.mode)]),
+            (realme::SET_ANC, [1, 1, value]) => self.mode = realme::anc(&[1, 1, *value])?,
+            (realme::SWITCHES, [1, realme::GAME_MODE]) => {
+                payload.extend([1, realme::GAME_MODE, u8::from(self.game_mode)]);
+            }
+            (realme::SET_SWITCH, [realme::GAME_MODE, enabled @ 0..=1]) => {
+                self.game_mode = *enabled == 1
+            }
+            (realme::CODECS, []) => payload.extend([0x83, 0]),
+            (realme::CODEC, []) => payload.push(self.codec),
+            (realme::SET_CODEC, [codec @ (1 | 2 | 8), _, 0]) => self.codec = *codec,
+            (realme::TAPS, query) if query == realme::TAP_QUERY => {
+                payload.push(self.taps.len() as u8);
+                for binding in self.taps {
+                    payload.extend(binding);
+                }
+            }
+            (realme::SET_TAP, [1, side, 1, gesture, action]) => {
+                let binding = self
+                    .taps
+                    .iter_mut()
+                    .find(|b| b[0] == *side && b[2] == *gesture)
+                    .ok_or_else(invalid)?;
+                binding[3] = *action;
+            }
+            _ => return Err(invalid()),
+        }
+        realme::frame(packet.cmd | 0x8000, packet.seq, &payload)
+    }
     fn gatt(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         let [l, r, b] = self.levels;
         Ok(match (self.model.protocol(), data) {
@@ -451,6 +495,7 @@ impl Transport for MockTransport {
             Protocol::GalaxyStandard | Protocol::GalaxyNew => Some(self.galaxy(data)?),
             Protocol::Soundcore => Some(self.soundcore(data)?),
             Protocol::EarFun | Protocol::HeyMelody | Protocol::Rcsp => self.earbuds(data)?,
+            Protocol::Realme => Some(self.realme(data)?),
             Protocol::Bose => Some(self.bose(data)?),
             Protocol::Tozo | Protocol::Jbl => Some(self.gatt(data)?),
             _ => return Err(io::ErrorKind::Unsupported.into()),
@@ -527,6 +572,7 @@ mod tests {
                 Protocol::MdrV1 | Protocol::MdrV2 => sony::frame(sony::DATA, 0, &[0x24, 0, 40, 0]),
                 Protocol::Soundcore => sc::frame(sc::SET, &[], false)?,
                 Protocol::HeyMelody => earbuds::hey_melody(0x8106, 9, &[0])?,
+                Protocol::Realme => realme::frame(0x0204, 0, &[3, 1, 1, 2])?,
                 Protocol::Rcsp => earbuds::rcsp(0x80, 0xf4, &[5, 4, 0, 11, 1, 0])?,
                 Protocol::EarFun => {
                     let cmd = if self.request.get(7) == Some(&0x15) {
@@ -571,7 +617,7 @@ mod tests {
 
     #[test]
     fn all_bluetooth_profiles_drain_bursts_before_each_readback() {
-        assert_eq!(DeviceModel::CATALOG.len(), 76);
+        assert_eq!(DeviceModel::CATALOG.len(), 77);
         for &(_, model) in DeviceModel::CATALOG {
             let drained = Arc::new(AtomicUsize::new(0));
             let link = Link::Native(Box::new(Burst {
