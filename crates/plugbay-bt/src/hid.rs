@@ -98,9 +98,18 @@ fn decode_output(success: bool, raw: &[u8]) -> Result<Vec<Headset>> {
 const MAX_OUTPUT: usize = 1024 * 1024;
 
 fn output(
+    cmd: Process,
+    timeout: Duration,
+    remaining: &Remaining<'_>,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    output_limited(cmd, timeout, remaining, MAX_OUTPUT)
+}
+
+fn output_limited(
     mut cmd: Process,
     timeout: Duration,
     remaining: &Remaining<'_>,
+    limit: usize,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     // A descendant can inherit stdout after HeadsetControl exits. A nonblocking
     // socket keeps both the read deadline and the child on the radio worker.
@@ -131,7 +140,7 @@ fn output(
                 Err(error) => break Err(error),
             },
             Ok(n) => {
-                if n > MAX_OUTPUT - raw.len() {
+                if n > limit - raw.len() {
                     break Err(ErrorKind::InvalidData.into());
                 }
                 raw.extend_from_slice(&chunk[..n]);
@@ -248,17 +257,21 @@ mod tests {
                 .kind(),
             ErrorKind::TimedOut
         );
-        // Keep each BSD dd write below the Unix socket's send-buffer size.
-        // A single >1 MiB write can block before delivering any bytes on macOS.
-        // Block-sized writes still cross the limit by exactly one block.
-        let mut flood = Process::new("/bin/dd");
-        flood.args([
-            "if=/dev/zero",
-            "bs=8192",
-            &format!("count={}", MAX_OUTPUT / 8192 + 1),
-        ]);
+        // Exercise the exact byte boundary independently of BSD dd throughput
+        // and socket-buffer scheduling on shared runners. Production stays 1 MiB.
+        let payload = "x".repeat(64);
+        let mut exact = Process::new("/usr/bin/printf");
+        exact.arg(&payload);
         assert_eq!(
-            output(flood, Duration::from_secs(5), &|| Ok(Duration::MAX))
+            output_limited(exact, Duration::from_secs(5), &|| Ok(Duration::MAX), 64)
+                .unwrap()
+                .1,
+            payload.as_bytes()
+        );
+        let mut flood = Process::new("/usr/bin/printf");
+        flood.arg(format!("{payload}x"));
+        assert_eq!(
+            output_limited(flood, Duration::from_secs(5), &|| Ok(Duration::MAX), 64)
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidData
