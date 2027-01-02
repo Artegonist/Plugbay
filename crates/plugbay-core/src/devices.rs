@@ -74,7 +74,7 @@ devices! {
     SonyXm5, "xm5", "Sony WH-1000XM5", Headphones, MdrV2;
     NothingEar2, "ear2", "Nothing Ear (2)", Buds, NtLink("B155");
     NothingEarA, "ear-a", "Nothing Ear (a)", Buds, NtLink("B162");
-    NothingEar2024, "ear", "Nothing Ear", Buds, NtLink("B171");
+    NothingEar2024, "ear", "Nothing Ear (2024)", Buds, NtLink("B171");
     RedmiBuds8Pro, "redmi-buds-8-pro", "REDMI Buds 8 Pro", Buds, Rcsp;
     RealmeBudsAir8Pro, "realme-buds-air-8-pro", "realme Buds Air 8 Pro", Buds, Realme;
 
