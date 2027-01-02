@@ -68,32 +68,30 @@ macro_rules! devices {
 }
 
 devices! {
+    // ── Не переставлять: тесты ждут эти шесть первыми ──
     HuaweiFreeBuds5i, "freebuds", "HUAWEI FreeBuds 5i", Buds, Huawei(16);
     CmfWatch2Pro, "watch", "CMF Watch Pro 2", Watch, Watch;
     CmfBuds2Pro, "cmf", "CMF Buds Pro 2", Buds, NtLink("B172");
     SonyXm5, "xm5", "Sony WH-1000XM5", Headphones, MdrV2;
     NothingEar2, "ear2", "Nothing Ear (2)", Buds, NtLink("B155");
     NothingEarA, "ear-a", "Nothing Ear (a)", Buds, NtLink("B162");
-    NothingEar2024, "ear", "Nothing Ear (2024)", Buds, NtLink("B171");
-    RedmiBuds8Pro, "redmi-buds-8-pro", "REDMI Buds 8 Pro", Buds, Rcsp;
-    RealmeBudsAir8Pro, "realme-buds-air-8-pro", "realme Buds Air 8 Pro", Buds, Realme;
 
-    CmfBuds, "cmf-buds", "CMF Buds", Buds, NtLink("B168");
-    CmfBudsPro, "cmf-pro", "CMF Buds Pro", Buds, NtLink("B163");
-    CmfBuds2, "cmf-2", "CMF Buds 2", Buds, NtLink("B179");
-    CmfHeadphonePro, "cmf-headphone", "CMF Headphone Pro", Headphones, NtLink("Headphone Pro");
-    CmfNeckbandPro, "cmf-neckband", "CMF Neckband Pro", Neckband, NtLink("B164");
+    // ── Nothing ──
+    NothingEar2024, "ear", "Nothing Ear (2024)", Buds, NtLink("B171");
     NothingEar1, "ear1", "Nothing Ear (1)", Buds, NtLink("B181");
     NothingEar3, "ear3", "Nothing Ear (3)", Buds, NtLink("B173");
     NothingEarStick, "ear-stick", "Nothing Ear (stick)", Buds, NtLink("B157");
     NothingEarOpen, "ear-open", "Nothing Ear (open)", Buds, NtLink("B174");
     NothingHeadphone1, "headphone-1", "Nothing Headphone (1)", Headphones, NtLink("B170");
 
-    SonyXm4, "xm4", "Sony WH-1000XM4", Headphones, MdrV1;
-    SonyXm6, "xm6", "Sony WH-1000XM6", Headphones, MdrV2;
-    SonyCh520, "ch520", "Sony WH-CH520", Headphones, MdrV2;
-    SonyCh720N, "ch720n", "Sony WH-CH720N", Headphones, MdrV2;
+    // ── CMF ──
+    CmfBuds, "cmf-buds", "CMF Buds", Buds, NtLink("B168");
+    CmfBudsPro, "cmf-pro", "CMF Buds Pro", Buds, NtLink("B163");
+    CmfBuds2, "cmf-2", "CMF Buds 2", Buds, NtLink("B179");
+    CmfHeadphonePro, "cmf-headphone", "CMF Headphone Pro", Headphones, NtLink("Headphone Pro");
+    CmfNeckbandPro, "cmf-neckband", "CMF Neckband Pro", Neckband, NtLink("B164");
 
+    // ── Huawei ──
     HuaweiFreeBuds3, "freebuds-3", "HUAWEI FreeBuds 3", Buds, Huawei(1);
     HuaweiFreeBuds4i, "freebuds-4i", "HUAWEI FreeBuds 4i", Buds, Huawei(16);
     HuaweiFreeBuds6i, "freebuds-6i", "HUAWEI FreeBuds 6i", Buds, Huawei(1);
@@ -113,6 +111,8 @@ devices! {
     HuaweiFreeClip2, "freeclip-2", "HUAWEI FreeClip 2", Buds, Huawei(1);
     HuaweiFreeLacePro, "freelace-pro", "HUAWEI FreeLace Pro", Neckband, Huawei(16);
     HuaweiFreeLacePro2, "freelace-pro-2", "HUAWEI FreeLace Pro 2", Neckband, Huawei(1);
+
+    // ── Honor ──
     HonorEarbuds2, "honor-2", "HONOR Earbuds 2", Buds, Huawei(16);
     HonorEarbuds2Se, "honor-2-se", "HONOR Earbuds 2 SE", Buds, Huawei(16);
     HonorEarbuds2Lite, "honor-2-lite", "HONOR Earbuds 2 Lite", Buds, Huawei(16);
@@ -120,6 +120,7 @@ devices! {
     HonorEarbudsS2, "honor-s2", "HONOR Earbuds S2", Buds, Huawei(1);
     HonorEarbudsX10Pro, "honor-x10-pro", "HONOR Earbuds X10 Pro", Buds, Huawei(1);
 
+    // ── Samsung ──
     GalaxyBuds, "buds-plus", "Samsung Galaxy Buds+", Buds, GalaxyStandard;
     GalaxyOn, "buds-on", "Samsung Galaxy Buds On", Buds, GalaxyNew;
     GalaxyLive, "buds-live", "Samsung Galaxy Buds Live", Buds, GalaxyStandard;
@@ -134,6 +135,13 @@ devices! {
     Galaxy4, "buds4", "Samsung Galaxy Buds4", Buds, GalaxyNew;
     Galaxy4Pro, "buds4-pro", "Samsung Galaxy Buds4 Pro", Buds, GalaxyNew;
 
+    // ── Sony ──
+    SonyXm4, "xm4", "Sony WH-1000XM4", Headphones, MdrV1;
+    SonyXm6, "xm6", "Sony WH-1000XM6", Headphones, MdrV2;
+    SonyCh520, "ch520", "Sony WH-CH520", Headphones, MdrV2;
+    SonyCh720N, "ch720n", "Sony WH-CH720N", Headphones, MdrV2;
+
+    // ── Soundcore ──
     SoundcoreQ30, "q30", "Soundcore Life Q30", Headphones, Soundcore;
     SoundcoreQ20i, "q20i", "Soundcore Q20i", Headphones, Soundcore;
     SoundcoreSpaceOne, "space-one", "Soundcore Space One", Headphones, Soundcore;
@@ -142,14 +150,29 @@ devices! {
     SoundcoreLiberty, "liberty-4-pro", "Soundcore Liberty 4 Pro", Buds, Soundcore;
     SoundcoreLiberty5, "liberty-5", "Soundcore Liberty 5", Buds, Soundcore;
 
-    OppoEncoAir3Pro, "enco-air3-pro", "OPPO Enco Air3 Pro", Buds, HeyMelody;
-    RedmiBuds5, "redmi-5", "Redmi Buds 5", Buds, Rcsp;
-    EarFunAirPro4, "air-pro-4", "EarFun Air Pro 4", Buds, EarFun;
+    // ── Bose ──
     BoseQc35, "qc35", "Bose QC35", Headphones, Bose;
     BoseQc45, "qc45", "Bose QC45", Headphones, Bose;
     BoseQc, "quietcomfort", "Bose QuietComfort Headphones", Headphones, Bose;
+
+    // ── JBL ──
     JblTune230Nc, "tune230nc", "JBL TUNE230NC TWS", Buds, Jbl;
     JblWaveBuds2, "wave-buds-2", "JBL Wave Buds 2", Buds, Jbl;
+
+    // ── Redmi ──
+    RedmiBuds8Pro, "redmi-buds-8-pro", "REDMI Buds 8 Pro", Buds, Rcsp;
+    RedmiBuds5, "redmi-5", "Redmi Buds 5", Buds, Rcsp;
+
+    // ── realme ──
+    RealmeBudsAir8Pro, "realme-buds-air-8-pro", "realme Buds Air 8 Pro", Buds, Realme;
+
+    // ── OPPO ──
+    OppoEncoAir3Pro, "enco-air3-pro", "OPPO Enco Air3 Pro", Buds, HeyMelody;
+
+    // ── EarFun ──
+    EarFunAirPro4, "air-pro-4", "EarFun Air Pro 4", Buds, EarFun;
+
+    // ── TOZO ──
     TozoNc9Pro, "nc9-pro", "TOZO NC9 Pro", Buds, Tozo;
 }
 
